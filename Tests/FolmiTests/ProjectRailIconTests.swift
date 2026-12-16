@@ -20,6 +20,27 @@ final class ProjectRailIconTests: XCTestCase {
         }
     }
 
+    func testDisplayImageTrimsOnlySharedPaddingAndIgnoresSoftShadow() throws {
+        let bitmap = try XCTUnwrap(CGContext(data: nil, width: 128, height: 128, bitsPerComponent: 8, bytesPerRow: 512,
+                                             space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        let bounds = CGRect(x: 0, y: 0, width: 128, height: 128)
+        bitmap.setFillColor(gray: 1, alpha: 1)
+        bitmap.fill(bounds)
+        let full = NSImage(cgImage: try XCTUnwrap(bitmap.makeImage()), size: .zero)
+        XCTAssertTrue(ProjectIconCache.displayImage(full) === full)
+
+        // A faint shadow surrounds a rectangular mark whose nearest edge is 12 pixels in.
+        bitmap.clear(bounds)
+        bitmap.setFillColor(gray: 0, alpha: 0.1)
+        bitmap.fill(bounds)
+        bitmap.setFillColor(gray: 0, alpha: 1)
+        bitmap.fill(bounds.insetBy(dx: 12, dy: 20))
+        let padded = NSImage(cgImage: try XCTUnwrap(bitmap.makeImage()), size: .zero)
+        let trimmed = ProjectIconCache.displayImage(padded)
+        XCTAssertEqual(trimmed.size, NSSize(width: 104, height: 104))
+        XCTAssertEqual(padded.size, NSSize(width: 128, height: 128))
+    }
+
     func testPreferencesReadOldSettingsAndRoundTripCustomIcons() async throws {
         var project = try JSONDecoder().decode(ProjectPreferences.self, from: Data(#"{"rootPath":"/test/project"}"#.utf8))
         XCTAssertNil(project.customIcon)

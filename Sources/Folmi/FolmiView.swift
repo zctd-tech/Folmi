@@ -437,7 +437,11 @@ struct ProjectRail: View {
                         }
                     }
                 }
-            }.frame(maxHeight: .infinity)
+                // Let the selection bar use the rail's left gutter without moving the icon column.
+                .padding(.leading, 6)
+            }
+            .padding(.leading, -6)
+            .frame(maxHeight: .infinity)
             Button(action: model.openRepository) {
                 RailRowLabel(symbol: "plus", title: "添加项目…", expanded: expanded)
             }.buttonStyle(.plain).foregroundStyle(.secondary).disabled(model.busy)
@@ -520,15 +524,21 @@ struct ProjectRail: View {
             .padding(.vertical, worktree ? 2 : 4)
             .foregroundStyle(ThemeColor(token: selected ? .accent : .foreground))
             .background(alignment: .leading) {
-                // The pill hugs the letter while closed and opens with the rail.
-                RoundedRectangle(cornerRadius: model.theme.style.radius(.control))
-                    .fill(ThemeColor(token: selected ? .selectedFill : .card,
-                                     opacity: (!selected && model.theme == .terrazzo && colorScheme == .dark) || (worktree && !selected) ? 0 : 1))
-                    .frame(width: expanded ? ProjectRail.openContentWidth : 32)
+                if selected {
+                    let colors = model.theme.definition.colors(dark: model.theme.style.darkRail || colorScheme == .dark)
+                    RoundedRectangle(cornerRadius: model.theme.style.radius(.control))
+                        .fill(colors.signal?.color.opacity(0.14) ?? colors.selectedFill.color)
+                        .frame(width: expanded ? ProjectRail.openContentWidth : 32)
+                        .overlay(alignment: .leading) {
+                            Capsule().fill((colors.signal ?? colors.accent).color)
+                                .frame(width: 3, height: 18).offset(x: -5)
+                        }
+                }
             }
         }
         .buttonStyle(.pressableRow).disabled(model.busy)
         .accessibilityLabel(name + status)
+        .accessibilityAddTraits(selected ? .isSelected : [])
         .help(help + status)
         .contextMenu {
             Button("在 Finder 中显示") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: project.rootPath)]) }

@@ -42,53 +42,71 @@ struct EditorCardTabs: View {
     }
 }
 
-/// Stable, named navigation; document tabs occupy their own row below it.
+/// File modes share a switch. Project pages stay directly reachable beside it.
 struct ContentModeSwitcher: View {
     let model: FolmiModel
     @Namespace private var fill
-    private static let modes: [(FolmiContent, String, String)] = [
-        (.editor, "doc.text", "编辑（打开的文件）"), (.diff, "plus.forwardslash.minus", "差异（左侧选中的改动）"),
+    private enum Presentation { case full, titles, icons }
+    private static let fileModes: [(FolmiContent, String, String)] = [
+        (.editor, "doc.text", "编辑（打开的文件）"), (.diff, "plus.forwardslash.minus", "差异（左侧选中的改动）")]
+    private static let projectPages: [(FolmiContent, String, String)] = [
         (.allChanges, "checklist", "全部改动（逐处验收）"), (.history, "clock", "历史（提交记录）"),
         (.tasks, "checkmark.square", "待办（随手记里的待办，⌘⇧T）")]
 
     var body: some View {
         let _ = PerfLog.body("ContentModeSwitcher")
-        // 待办 gives up its title first, so the four review pages keep theirs a while longer on a narrow card.
         ViewThatFits(in: .horizontal) {
-            navigation(titled: Set(Self.modes.map(\.0)))
-            navigation(titled: Set(Self.modes.map(\.0)).subtracting([.tasks]))
-            navigation(titled: [])
+            navigation(.full)
+            navigation(.titles)
+            navigation(.icons)
         }
     }
 
-    private func navigation(titled: Set<FolmiContent>) -> some View {
-        HStack(spacing: 1) {
-            ForEach(Self.modes, id: \.0) { mode, symbol, help in
-                let selected = model.content == mode
-                // The page dissolves only for a switch made here: one restored at launch or made by the app lands at once.
-                Button { withMotion(Motion.state) { model.showContent(mode) } } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: symbol).font(.system(size: Metrics.iconSize, weight: .medium))
-                        if titled.contains(mode) {
-                            Text(mode.rawValue).themedFont(.system(size: 12, weight: .medium), points: 12).fixedSize()
-                        }
-                    }
-                    .foregroundStyle(ThemeColor(token: selected ? .foreground : .secondaryText))
-                    .padding(.horizontal, 7).frame(height: Metrics.iconButton)
-                    .background {
-                        if selected { SegmentThumb().matchedGeometryEffect(id: "mode", in: fill) }
-                    }
-                    .contentShape(Rectangle())
+    private func navigation(_ presentation: Presentation) -> some View {
+        HStack(spacing: presentation == .full ? 8 : 6) {
+            HStack(spacing: 1) {
+                ForEach(Self.fileModes, id: \.0) { mode, symbol, help in
+                    button(mode, symbol: symbol, help: help, presentation: presentation, fileMode: true)
                 }
-                .buttonStyle(.pressable)
-                .help(help)
-                .accessibilityLabel(mode.rawValue)
-                .accessibilityAddTraits(selected ? .isSelected : [])
+            }
+            .segmentTrack()
+            Divider().frame(height: 16)
+            HStack(spacing: 2) {
+                ForEach(Self.projectPages, id: \.0) { mode, symbol, help in
+                    button(mode, symbol: symbol, help: help, presentation: presentation, fileMode: false)
+                }
             }
         }
-        .segmentTrack()
         .motion(Motion.state, value: model.content)
         .fixedSize()
+    }
+
+    private func button(_ mode: FolmiContent, symbol: String, help: String, presentation: Presentation, fileMode: Bool) -> some View {
+        let selected = model.content == mode
+        let padding: CGFloat = presentation == .full ? (fileMode ? 9 : 7) : 6
+        return Button { withMotion(Motion.state) { model.showContent(mode) } } label: {
+            HStack(spacing: 4) {
+                if presentation == .icons || (presentation == .full && !fileMode) {
+                    Image(systemName: symbol).font(.system(size: Metrics.iconSize, weight: .medium))
+                }
+                if presentation != .icons {
+                    Text(mode.rawValue).themedFont(.system(size: 12, weight: selected ? .semibold : .regular), points: 12).fixedSize()
+                }
+            }
+            .foregroundStyle(ThemeColor(token: selected ? .foreground : .secondaryText))
+            .padding(.horizontal, padding).frame(minWidth: Metrics.iconButton, minHeight: Metrics.iconButton)
+            .background {
+                if selected {
+                    if fileMode { SegmentThumb().matchedGeometryEffect(id: "file", in: fill) }
+                    else { TabBackground(selected: true).matchedGeometryEffect(id: "project", in: fill) }
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.pressable)
+        .help(help)
+        .accessibilityLabel(mode.rawValue)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
 

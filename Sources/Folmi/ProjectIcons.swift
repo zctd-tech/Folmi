@@ -134,6 +134,29 @@ struct ProjectIconCache: Sendable {
         size.width > 0 && size.height > 0 && max(size.width, size.height) / min(size.width, size.height) <= 1.25
     }
 
+    /// App icons often include a transparent margin and a soft shadow. Trim only the common inset
+    /// on all four sides of the cached square thumbnail, keeping the artwork centered and the PNG intact.
+    static func displayImage(_ image: NSImage) -> NSImage {
+        guard let source = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return image }
+        let edge = source.width
+        guard edge == 128, source.height == edge,
+              let rgba = CGContext(data: nil, width: edge, height: edge, bitsPerComponent: 8, bytesPerRow: edge * 4,
+                                   space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+              let pixels = rgba.data?.assumingMemoryBound(to: UInt8.self) else { return image }
+        let bounds = CGRect(x: 0, y: 0, width: edge, height: edge)
+        rgba.setBlendMode(.copy)
+        rgba.draw(source, in: bounds)
+        var inset = edge / 2
+        for y in 0..<edge {
+            for x in 0..<edge where pixels[(y * edge + x) * 4 + 3] >= 128 {
+                inset = min(inset, x, y, edge - 1 - x, edge - 1 - y)
+                if inset == 0 { return image }
+            }
+        }
+        guard inset < edge / 2, let cropped = source.cropping(to: bounds.insetBy(dx: CGFloat(inset), dy: CGFloat(inset))) else { return image }
+        return NSImage(cgImage: cropped, size: NSSize(width: cropped.width, height: cropped.height))
+    }
+
     static func thumbnail(from url: URL) -> Data? {
         guard url.isFileURL, extensions.contains(url.pathExtension.lowercased()),
               (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
@@ -185,10 +208,10 @@ final class ProjectIcons {
             defer { if !Task.isCancelled { self?.searches[path] = nil } }
             let saved = await Task.detached(priority: .utility) {
                 let metadata = (try? Data(contentsOf: cache.metadata(path))).flatMap { try? JSONDecoder().decode(ProjectIconCache.Search.self, from: $0) }
-                let auto = firstLoad ? NSImage(contentsOf: cache.autoImage(path)) : nil
+                let auto = firstLoad ? NSImage(contentsOf: cache.autoImage(path)).map(ProjectIconCache.displayImage) : nil
                 var custom: NSImage?
                 if firstLoad, case .image(let name) = project.customIcon, let url = cache.customImage(name, path: path) {
-                    custom = NSImage(contentsOf: url)
+                    custom = NSImage(contentsOf: url).map(ProjectIconCache.displayImage)
                 }
                 return (metadata, auto, custom)
             }.value
@@ -208,7 +231,7 @@ final class ProjectIcons {
             do {
                 if let png {
                     try cache.write(png, to: cache.autoImage(path))
-                    automatic[path] = NSImage(data: png)
+                    automatic[path] = NSImage(data: png).map(ProjectIconCache.displayImage)
                 } else if source == nil {
                     try? FileManager.default.removeItem(at: cache.autoImage(path))
                     automatic[path] = nil
@@ -236,7 +259,9 @@ final class ProjectIcons {
         for url in [cache.autoImage(path), cache.metadata(path)] { try? FileManager.default.removeItem(at: url) }
     }
 
-    func showCustom(_ png: Data?, path: String) { custom[path] = png.flatMap { NSImage(data: $0) } }
+    func showCustom(_ png: Data?, path: String) {
+        custom[path] = png.flatMap { NSImage(data: $0) }.map(ProjectIconCache.displayImage)
+    }
 }
 
 extension FolmiModel {

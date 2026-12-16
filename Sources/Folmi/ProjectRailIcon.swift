@@ -7,6 +7,8 @@ struct ProjectRailIcon: View {
     let help: String
     var allowsDrop = true
     @State private var targeted = false
+    private let iconSize: CGFloat = 26
+    private let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
 
     var body: some View {
         content
@@ -30,18 +32,19 @@ struct ProjectRailIcon: View {
         if case .emoji(let emoji) = project.customIcon {
             Text(emoji).font(.system(size: 17))
         } else if let image = image {
-            Image(nsImage: image).resizable().frame(width: 22, height: 22)
-                .clipShape(RoundedRectangle(cornerRadius: 5))
-                .overlay { RoundedRectangle(cornerRadius: 5).strokeBorder(Color(nsColor: .separatorColor), lineWidth: 0.5) }
+            Image(nsImage: image).resizable().interpolation(.high).frame(width: iconSize, height: iconSize)
+                .background(Color(white: 0.5))
+                .clipShape(shape)
+                .overlay { shape.strokeBorder(.themed(.foreground, opacity: 0.28), lineWidth: 0.5) }
         } else {
             let theme = model.theme.definition
             let fill = theme.projectBadges[ProjectIconCache.paletteIndex(project.rootPath)]
             Text(ProjectIconCache.abbreviation(project.name))
-                .themedFont(.system(size: 11, weight: .semibold), points: 11)
+                .themedFont(.system(size: 12, weight: .semibold), points: 12)
                 .minimumScaleFactor(0.75).lineLimit(1)
-                .frame(width: 22, height: 22)
+                .frame(width: iconSize, height: iconSize)
                 .foregroundStyle(theme.light.foreground.color)
-                .background(fill.color, in: RoundedRectangle(cornerRadius: 5))
+                .background(fill.color, in: shape)
         }
     }
 
