@@ -46,6 +46,48 @@ final class ReviewWorkflowTests: XCTestCase {
         }
     }
 
+    func testTaskOpensRequestedSessionAndPersistsItsScopeWithoutSending() async throws {
+        let f = try await Fixture(); defer { f.close() }
+        let model = try await f.open()
+        let before = try XCTUnwrap(model.snapshot)
+        let plan = try await f.repo.planTask(base: "HEAD", branch: "task/a", directory: f.parent.appendingPathComponent("task-a"),
+                                             copying: [], expectedFingerprint: before.fingerprint)
+        model.agentDraft = "existing"
+        model.startDevelopmentTask(plan, name: "demo", allowed: ["src"], target: .codex)
+        XCTAssertFalse(model.busy)
+        XCTAssertEqual(model.agentDraft, "existing")
+        model.agentDraft = ""
+        model.startDevelopmentTask(plan, name: "demo", allowed: ["src"], target: .codex)
+        try await Self.wait { !model.busy && (model.snapshot?.branch == "task/a" || model.errorMessage != nil) }
+        XCTAssertNil(model.errorMessage)
+        XCTAssertEqual(model.snapshot?.branch, "task/a")
+        XCTAssertTrue(model.aiTabSelected)
+        XCTAssertEqual(model.agentSession?.agent, .codex)
+        XCTAssertTrue(model.agentDraft.contains("src"))
+        XCTAssertFalse(model.agentSession?.isBusy == true)
+        let project = try XCTUnwrap(model.store.load().projects.first { $0.name == "demo" })
+        XCTAssertEqual(project.developmentTask?.allowed, ["src"])
+        XCTAssertEqual(project.developmentTask?.base, before.head)
+        let after = try await f.repo.load()
+        XCTAssertEqual(before.fingerprint, after.fingerprint)
+    }
+
+    func testHunkGroupsDoNotDuplicateAfterFirstCommit() throws {
+        let files = [FileChange(path: "sample", indexCode: ".", worktreeCode: "M")]
+        var plan = CommitGrouping(files: files, batches: [])
+        let a = try XCTUnwrap(plan.groups.first)
+        let b = CommitGrouping.Group(name: "second", paths: [])
+        plan.groups.append(b)
+        plan.movePart(path: "sample", key: "two", all: ["one", "two"], from: a.id, to: b.id)
+        XCTAssertEqual(plan.groups.first?.parts["sample"], ["one"])
+        XCTAssertEqual(plan.groups.last?.parts["sample"], ["two"])
+        var restored = CommitGrouping(files: files, batches: [], previous: plan)
+        restored.reconcile("sample", keys: ["two", "changed"])
+        XCTAssertEqual(restored.groups.first?.id, b.id)
+        XCTAssertEqual(restored.groups.first?.parts["sample"], ["two"])
+        XCTAssertEqual(restored.groups.last?.parts["sample"], ["changed"])
+    }
+
     func testCheckpointDistinguishesAcceptedNewAndRevertedAndPreservesIndex() async throws {
         let f = try await Fixture(); defer { f.close() }
         try await f.clean()

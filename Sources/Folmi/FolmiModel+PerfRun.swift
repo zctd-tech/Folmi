@@ -23,6 +23,7 @@ extension FolmiModel {
             // Like a person going down the changes list: the list is what is on screen.
             showSideTab(.changes)
             for file in filesInArea.prefix(8) {
+                PerfLog.note("selection.request", file.path)
                 selectFiles([file.id]); try? await Task.sleep(for: .milliseconds(700))
             }
             guard let root = repositoryURL else { NSApp.terminate(nil); return }
@@ -91,6 +92,7 @@ extension FolmiModel {
                 if let editorColumns { editorWorkspace?.columns = editorColumns }
                 if let markdownReading { editorWorkspace?.markdownReading = markdownReading }
             }
+            PerfLog.logPeakMemory()
             NSApp.terminate(nil)
         }
     }
@@ -178,7 +180,20 @@ extension FolmiModel {
 
         guard openPerfDocument("large.swift", in: workspace) else { return }
         try? await Task.sleep(for: .seconds(1))
-        _ = await measurePerfTyping("large.swift", label: "code", in: workspace)
+        guard await measurePerfTyping("large.swift", label: "code", in: workspace),
+              let editor = PerfLog.editorForTyping(root: workspace.root, column: workspace.columns.activeID, path: "large.swift"),
+              let scroll = editor.enclosingScrollView else { return }
+        // Run after the original workload so scrolling does not prime layout for typing.
+        for _ in 0..<12 {
+            let start = ContinuousClock.now
+            let clip = scroll.contentView
+            clip.scroll(to: NSPoint(x: 0, y: clip.bounds.minY + 96))
+            scroll.reflectScrolledClipView(clip)
+            scroll.layoutSubtreeIfNeeded()
+            scroll.displayIfNeeded()
+            await waitForPerfFrame()
+            PerfLog.interval("editor.scrollFrame", since: start)
+        }
     }
 
     private func openPerfDocument(_ path: String, in workspace: EditorWorkspace) -> Bool {

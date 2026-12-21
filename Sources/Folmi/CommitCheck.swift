@@ -20,6 +20,7 @@ struct CommitCheck: Equatable {
         }
     }
     var findings: [Finding] = []
+    var problem: String?
     /// Fingerprint of the snapshot the check ran on.
     var fingerprint = ""
     /// Every staged hunk with its line keys, to tell which of them were never seen (see `unreviewed`).
@@ -46,14 +47,17 @@ struct CommitCheck: Equatable {
     static func run(patch: String, stagedPaths: [String], sizes: [String: Int], fingerprint: String) -> CommitCheck {
         var check = CommitCheck(fingerprint: fingerprint)
         var seen = Set<Finding>()
-        func add(_ finding: Finding) { if seen.insert(finding).inserted, check.findings.count < 12 { check.findings.append(finding) } }
+        func add(_ finding: Finding) { if seen.insert(finding).inserted { check.findings.append(finding) } }
         for path in stagedPaths where SecretScan.isSensitivePath(path) { add(Finding(kind: .sensitiveFile, path: path, detail: "通常不应提交")) }
         for (path, size) in sizes where size > largeBytes { add(Finding(kind: .largeFile, path: path, detail: "\(size / 1024 / 1024) MB")) }
         var path = ""
         var lineNumber = 0
+        var inHunk = false
         for line in patch.components(separatedBy: "\n") {
-            if line.hasPrefix("+++ ") { path = line.hasPrefix("+++ b/") ? String(line.dropFirst(6)) : String(line.dropFirst(4)); continue }
+            if line.hasPrefix("diff --git ") { inHunk = false; continue }
+            if !inHunk, line.hasPrefix("+++ ") { path = line.hasPrefix("+++ b/") ? String(line.dropFirst(6)) : String(line.dropFirst(4)); continue }
             if line.hasPrefix("@@ ") {
+                inHunk = true
                 lineNumber = Int(line.split(separator: "+").dropFirst().first?.split(separator: ",").first?.split(separator: " ").first ?? "") ?? 0
                 continue
             }
@@ -70,6 +74,7 @@ struct CommitCheck: Equatable {
                 lineNumber += 1
             } else if line.hasPrefix(" ") { lineNumber += 1 }
         }
+        check.findings = check.findings.filter(\.blocking) + check.findings.filter { !$0.blocking }
         return check
     }
 }
@@ -77,22 +82,26 @@ struct CommitCheck: Equatable {
 extension FolmiModel {
     /// Re-checks what is staged after it changed; quick (one `git diff --cached`), off the main thread for the scan.
     func scheduleCommitCheck() {
-        guard let repository, let snapshot, let root = repositoryURL else { return }
+        guard !commitCheckWaiting, let repository, let snapshot, let root = repositoryURL else { return }
         let staged = snapshot.files.filter(\.hasStaged)
         guard !staged.isEmpty else { if commitCheck != nil { commitCheck = nil }; return }
         guard commitCheck?.fingerprint != snapshot.fingerprint else { return }
         let fingerprint = snapshot.fingerprint
         commitCheckTask?.cancel()
         commitCheckTask = Task { [weak self] in
-            guard let check = try? await Self.checkStaged(repository, root: root, paths: staged.map(\.path), fingerprint: fingerprint) else { return }
-            guard let self, !Task.isCancelled, self.snapshot?.fingerprint == fingerprint else { return }
+            let check: CommitCheck
+            do { check = try await Self.checkStaged(repository, root: root, paths: staged.map(\.path), fingerprint: fingerprint) }
+            catch { check = CommitCheck(problem: error.localizedDescription, fingerprint: fingerprint) }
+            guard let self, !Task.isCancelled, self.repository === repository, self.snapshot?.fingerprint == fingerprint else { return }
             self.commitCheck = check
         }
     }
 
     /// The check of what is staged now, labelled with `fingerprint`, the snapshot it belongs to.
-    static func checkStaged(_ repository: GitRepository, root: URL, paths: [String], fingerprint: String) async throws -> CommitCheck {
-        let patch = try await repository.stagedReviewPatch(limit: 2_000_000)
+    static func checkStaged(_ repository: GitRepository, root: URL, paths: [String], fingerprint: String, full: Bool = false) async throws -> CommitCheck {
+        let patch = try await repository.stagedReviewPatch(limit: full ? 64 * 1_024 * 1_024 : 2_000_000,
+                                                           expectedFingerprint: full ? fingerprint : nil)
+        try Task.checkCancellation()
         let check = await Task.detached(priority: .userInitiated) { () -> CommitCheck in
             var sizes: [String: Int] = [:]
             for path in paths {
@@ -108,26 +117,30 @@ extension FolmiModel {
         return check
     }
 
-    /// Commit pressed before the check of exactly what is staged finished: wait for it, then press again for the user,
-    /// so a found secret still asks first. A check that cannot run does not let the commit through.
-    func commitAfterCheck(_ state: RepositorySnapshot) {
+    func continueCommitCheck() {
+        guard let snapshot, !busy else { return }
+        commitAfterCheck(snapshot, resumeCommit: false)
+    }
+
+    /// Only a pending commit can resume automatically. Continuing a truncated scan never commits.
+    func commitAfterCheck(_ state: RepositorySnapshot, resumeCommit: Bool = true) {
         guard let repository, !commitCheckWaiting else { return }
+        commitCheckTask?.cancel()
         commitCheckWaiting = true
         let paths = state.files.filter(\.hasStaged).map(\.path)
-        Task { [weak self] in
+        commitCheckTask = Task { [weak self] in
             let result: Result<CommitCheck, Error>
-            do { result = .success(try await Self.checkStaged(repository, root: state.root, paths: paths, fingerprint: state.fingerprint)) }
+            do { result = .success(try await Self.checkStaged(repository, root: state.root, paths: paths, fingerprint: state.fingerprint, full: !resumeCommit)) }
             catch { result = .failure(error) }
-            guard let self else { return }
+            guard let self, !Task.isCancelled, self.repository === repository, self.snapshot?.fingerprint == state.fingerprint else { return }
             self.commitCheckWaiting = false
             switch result {
             case .failure(let error):
+                self.commitCheck = CommitCheck(problem: error.localizedDescription, fingerprint: state.fingerprint)
                 self.errorMessage = "提交前检查没能完成，没有提交：\(error.localizedDescription)"
             case .success(let check):
-                // Something changed while checking: the next press checks the new state.
-                guard self.snapshot?.fingerprint == state.fingerprint else { return }
                 self.commitCheck = check
-                self.commit()
+                if resumeCommit { self.commit() }
             }
         }
     }

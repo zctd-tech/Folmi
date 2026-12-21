@@ -98,6 +98,13 @@ struct GitHubCLI: Sendable {
         return .unavailable(reason: "请先用 GitHub CLI 登录 \(repository.host)。", command: repository.loginCommand)
     }
 
+    func activeLogin() async -> String? {
+        let output = try? await checked(["api", "user", "--hostname", repository.host, "--jq", ".login"])
+        guard let login = output?.trimmingCharacters(in: .whitespacesAndNewlines),
+              login.wholeMatch(of: /[A-Za-z0-9][A-Za-z0-9_-]*/) != nil, login != "null" else { return nil }
+        return login
+    }
+
     func defaultBranch() async throws -> String? {
         struct Repository: Decodable {
             struct Branch: Decodable { let name: String }
@@ -181,8 +188,13 @@ struct GitHubCLI: Sendable {
 
     private func run(_ arguments: [String], input: Data? = nil, timeout: TimeInterval = 20,
                      keepStdoutTail: Bool = false) async throws -> CommandResult {
+        try await Self.invoke(executable, at: root, arguments: arguments, input: input, timeout: timeout, keepStdoutTail: keepStdoutTail)
+    }
+
+    static func invoke(_ executable: URL, at root: URL, arguments: [String], input: Data? = nil,
+                       timeout: TimeInterval = 30, keepStdoutTail: Bool = false) async throws -> CommandResult {
         try await CommandRunner.run(DeliveryCommand(executable: executable, arguments: arguments), at: root,
-                                    environment: ["GH_PROMPT_DISABLED": "1", "GH_NO_UPDATE_NOTIFIER": "1",
+                                    environment: ["GIT_TERMINAL_PROMPT": "0", "GH_PROMPT_DISABLED": "1", "GH_NO_UPDATE_NOTIFIER": "1",
                                                   "GH_NO_EXTENSION_UPDATE_NOTIFIER": "1", "NO_COLOR": "1", "GH_PAGER": "cat",
                                                   "GH_DEBUG": ""],
                                     input: input, timeout: timeout, keepStdoutTail: keepStdoutTail)

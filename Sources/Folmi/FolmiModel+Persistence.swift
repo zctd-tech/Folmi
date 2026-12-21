@@ -61,6 +61,7 @@ extension FolmiModel {
                 saved[index].terminalSessionIDs = []
             }
         }
+        preferences.rail = rail
         preferences.projects = saved
         preferences.appearance = appearance
         preferences.theme = theme

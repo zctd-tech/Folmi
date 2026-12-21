@@ -387,7 +387,7 @@ struct ProjectFileTreeView: View {
         if let onSendPath { Button("把路径发到终端") { onSendPath(node.path) } }
         if let onTerminalHere { Button(node.isDirectory ? "在终端中进入这个文件夹" : "在终端中进入所在文件夹") { onTerminalHere(node.path, node.isDirectory) } }
         if let onIgnore {
-            Button(node.isDirectory ? "忽略这个文件夹（加进 .gitignore）" : "忽略这个文件（加进 .gitignore）") { onIgnore(node.path, node.isDirectory) }
+            Button("查看或添加忽略规则…") { onIgnore(node.path, node.isDirectory) }
         }
         if let root {
             Divider()

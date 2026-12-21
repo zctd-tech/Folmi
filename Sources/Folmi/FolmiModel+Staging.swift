@@ -10,7 +10,8 @@ extension FolmiModel {
     func selectFiles(_ ids: Set<String>, in newArea: ChangeArea? = nil, restoringLines: [String: Set<Int>] = [:]) {
         guard !busy else { return }
         if let newArea, newArea != area { area = newArea }
-        prefetchTaskValue?.cancel()
+        backgroundWork.cancel(.neighbours)
+        backgroundWork.noteInteraction()
         reviewCommentReveal = nil
         diffSwitchStart = .now; PerfLog.resetBodies()
         let files = filesInArea.filter { ids.contains($0.id) }

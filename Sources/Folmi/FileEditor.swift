@@ -14,6 +14,7 @@ struct FileEditorPane: View {
     var markdownSideBySideBlockedReason: String?
     var onNavigate: ((Bool) -> Void)?
     @Environment(\.folmiTheme) private var theme
+    @State private var sourceMounted = false
     @State private var syntaxStatus = "词法高亮"
     @State private var comparedConflict: EditorSaveConflict?
     @State private var comparison: EditorComparison?
@@ -137,17 +138,20 @@ struct FileEditorPane: View {
                                         .padding(.horizontal, 14).padding(.top, 8).padding(.bottom, 6)
                                         .transition(.opacity.animation(Motion.resolved(Motion.reveal, reduceMotion: reduceMotion)))
                                 }
-                                // Keep both hosts alive at the same place in the document. Visibility and input
-                                // change together, without waiting for a cross-fade.
+                                // A restored reader supplies its own outline. Create TextKit only when the
+                                // source first becomes visible, then keep its selection and undo manager alive.
                                 ZStack {
-                                    NativeCodeEditor(workspace: workspace, documentID: document.id, text: Binding(
-                                        get: { workspace.documents.first { $0.id == document.id }?.text ?? "" },
-                                        set: { workspace.updateText(id: document.id, text: $0) }
-                                    ), syntaxStatus: $syntaxStatus, column: column, tracksDocumentRevision: true,
-                                                     compareClipboard: compareClipboard)
-                                    .opacity(reading || document.preview != nil ? 0 : 1)
-                                    .allowsHitTesting(!reading && document.preview == nil)
-                                    .accessibilityHidden(reading || document.preview != nil)
+                                    if sourceMounted || !reading {
+                                        NativeCodeEditor(workspace: workspace, documentID: document.id, text: Binding(
+                                            get: { workspace.documents.first { $0.id == document.id }?.text ?? "" },
+                                            set: { workspace.updateText(id: document.id, text: $0) }
+                                        ), syntaxStatus: $syntaxStatus, column: column, tracksDocumentRevision: true,
+                                                         compareClipboard: compareClipboard)
+                                        .opacity(reading || document.preview != nil ? 0 : 1)
+                                        .allowsHitTesting(!reading && document.preview == nil)
+                                        .accessibilityHidden(reading || document.preview != nil)
+                                        .onAppear { sourceMounted = true }
+                                    }
                                     // Kept for code files too (rendering nothing), so coming back to a Markdown file does not
                                     // build and load a new web view.
                                     MarkdownReaderView(workspace: workspace, documentID: document.id, text: isMarkdown ? document.text : "",

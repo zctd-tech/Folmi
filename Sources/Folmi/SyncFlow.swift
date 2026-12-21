@@ -36,10 +36,11 @@ extension FolmiModel {
     @discardableResult
     func fetchNow(root: URL) async -> Bool {
         guard repositoryURL == root, !gitStartupState.blocksGit, snapshot?.remotes.isEmpty == false else { return false }
-        if let job = fetchJobs[root] { return await job.value }
+        let common = Self.fetchKey(root)
+        if let job = fetchJobs[common] { return await job.value }
         let environment = commandEnvironment
         let job = Task { () -> Bool in
-            defer { fetchJobs[root] = nil }
+            defer { fetchJobs[common] = nil }
             do {
                 let changes = try await Task.detached(priority: .utility) {
                     try GitRepository.fetchRemoteChanges(root: root, environment: environment)
@@ -52,12 +53,15 @@ extension FolmiModel {
                 guard refreshed else { throw FolmiFailure(message: "已取回远端，但没能读取本地分支状态。请重新检查。") }
                 remoteFetchChanges = changes
                 lastFetch = checkedAt
+                recordFetchSuccess(common, at: checkedAt)
+                batchFetchResults[common.path] = "已取回"
                 fetchProblem = nil
                 if showPull, !pullLoading { await readPullPlan(repository) }
                 if !gitStartupState.blocksGit { board.refresh(projects: projects) }
                 return true
             } catch {
                 guard repositoryURL == root else { return false }
+                batchFetchResults[common.path] = "取回失败"
                 fetchProblem = error.localizedDescription
                 pullPlan = nil
                 // A fetch of multiple remotes may have updated some refs before failing.
@@ -65,7 +69,7 @@ extension FolmiModel {
                 return false
             }
         }
-        fetchJobs[root] = job
+        fetchJobs[common] = job
         let success = await job.value
         if success { await checkReviewWatches(root: root) }
         return success

@@ -45,6 +45,23 @@ final class EditorSessionTests: XCTestCase {
         XCTAssertFalse(restored.hasUnsavedChanges)
     }
 
+    func testHiddenTabLoadsLatestBytesAndRejectsReplacedSymlinks() throws {
+        for path in ["current", "other", "link"] { try write(path, "original") }
+        let editor = EditorWorkspace(root: root)
+        editor.restoreSession(tabs: ["current", "other", "link"].map { EditorTabState(path: $0) }, selectedPath: "current")
+        XCTAssertEqual(editor.documents.filter(\.deferred).map(\.id), ["other", "link"])
+        try write("other", "edited while hidden")
+        editor.selectedDocumentID = "other"
+        XCTAssertEqual(editor.selectedDocument?.text, "edited while hidden")
+        let url = root.appendingPathComponent("link")
+        try FileManager.default.removeItem(at: url)
+        try FileManager.default.createSymbolicLink(at: url, withDestinationURL: root.appendingPathComponent("current"))
+        editor.selectedDocumentID = "link"
+        XCTAssertNotEqual(editor.selectedDocumentID, "link")
+        XCTAssertNotNil(editor.errorMessage)
+        XCTAssertFalse(editor.hasUnsavedChanges)
+    }
+
     func testTreePreviewsReuseOneTabAndRestoreOnlyPinnedFiles() throws {
         for file in ["a.txt", "b.txt", "c.png"] { try write(file, file) }
         let workspace = EditorWorkspace(root: root)

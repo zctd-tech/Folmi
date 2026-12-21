@@ -1,6 +1,8 @@
 #!/bin/zsh
 # Measures launch and switching in the release app against a throwaway repository, then prints a summary.
 #   scripts/perf.sh [--budget] [runs] [source-repo]
+# FOLMI_PERF_MANY_PROJECTS=1 adds 60 repositories and a linked worktree to the rail.
+# FOLMI_PERF_BUILD_SYSTEM=native uses SwiftPM without Xcode's optional Metal compiler.
 # With --budget, medians and the large/huge stall ratio are checked; the script exits 1 when one is over.
 # The source repository is cloned into a temp folder and edited there; the app uses its own settings file, so neither
 # the source nor your normal Folmi settings are touched. The app window comes to the front while it runs.
@@ -94,8 +96,11 @@ for path, content in files.items():
         (root / path).write_text(content)
 PY
 
-./scripts/swift-limited.sh swift build -c release --product Folmi --jobs "${FOLMI_SWIFT_JOBS:-4}" >/dev/null
-binary_dir="$(swift build -c release --show-bin-path)"
+typeset -a build_options
+build_options=()
+if [[ -n "${FOLMI_PERF_BUILD_SYSTEM:-}" ]]; then build_options=(--build-system "$FOLMI_PERF_BUILD_SYSTEM"); fi
+./scripts/swift-limited.sh swift build "${build_options[@]}" -c release --product Folmi --jobs "${FOLMI_SWIFT_JOBS:-4}" >/dev/null
+binary_dir="$(swift build "${build_options[@]}" -c release --show-bin-path)"
 # Give WindowServer and WebKit a distinct app identity instead of sharing an unbundled process name with Folmi.
 app="$work/FolmiPerf.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
@@ -128,6 +133,16 @@ import json, pathlib, sys
 settings, small, large, huge, ui = sys.argv[1:]
 projects = [{"rootPath": path, "name": name, "isDemo": False, "environment": {}}
             for path, name in [(small, "perf"), (large, "perf-large"), (huge, "perf-huge"), (ui, "perf-ui")]]
+import os, subprocess
+if os.environ.get("FOLMI_PERF_MANY_PROJECTS") == "1":
+    root = pathlib.Path(large).parent
+    for number in range(60):
+        folder = root / f"project-{number:02}"
+        subprocess.run(["git", "init", "--quiet", "--template=", str(folder)], check=True)
+        projects.append({"rootPath": str(folder), "name": folder.name})
+    tree = root / "linked"
+    subprocess.run(["git", "-C", large, "worktree", "add", "--quiet", "--detach", str(tree), "HEAD"], check=True)
+    projects.append({"rootPath": str(tree), "name": tree.name})
 pathlib.Path(settings).write_text(json.dumps({"version": 1, "selectedProjectPath": small, "projects": projects}))
 PY
 
@@ -185,6 +200,8 @@ for run in range(1, runs + 1):
     counts = collections.Counter()
     run_phases = collections.defaultdict(float)
     path = work / f"run-{run}.tsv"
+    selecting = False
+    echoes = 0
     for line in (path.read_text().splitlines() if path.exists() else []):
         name, ms, detail = (line.split("\t") + [""])[:3]
         if name == "error":
@@ -193,10 +210,23 @@ for run in range(1, runs + 1):
             continue
         key = f"{name} {detail.split()[0]}" if name in ("switch.reader", "editor.keystroke") else name
         counts[key] += 1
+        if name == "switch.diffFrame":
+            switch["diff.firstFrame" if counts[key] == 1 else "diff.followingFrame"].append(float(ms))
+        if name == "memory.peakMiB":
+            print(f"第 {run} 次主进程峰值内存 {ms} MiB")
+            continue
+        if name == "selection.request":
+            selecting = True
+            continue
+        if name == "selection.echo":
+            if selecting and detail == "差异": echoes += 1
+            continue
+        if name == "switch.refreshFrame": selecting = False
         if ".phase." in name:
             run_phases[(name, detail.split()[0])] += float(ms)
             continue
         (launch if name.startswith("launch.") else switch)[key].append(float(ms))
+    print(f"第 {run} 次差异选择 {counts['selection.request']} 次，显示 {counts['switch.diffFrame']} 次，差异列表回传 {echoes} 次")
     for (name, _), total in run_phases.items():
         phases[name].append(total)
     for name, count in expected.items():

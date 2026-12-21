@@ -25,6 +25,89 @@ final class StartupEnvironmentTests: XCTestCase {
         }
     }
 
+    func testEarlyWebKitWarmupNeedsARestoredMarkdownReader() async throws {
+        try await withModel { model in
+            var project = ProjectPreferences(rootPath: "/example", name: "example")
+            project.lastContent = FolmiContent.editor.rawValue
+            project.selectedEditorPath = "docs/start.md"
+            model.preferences.projects = [project]
+            model.preferences.markdownReading = true
+            XCTAssertFalse(model.startsInReader)
+            model.preferences.selectedProjectPath = project.rootPath
+            XCTAssertTrue(model.startsInReader)
+            model.preferences.markdownReading = false
+            XCTAssertFalse(model.startsInReader)
+            model.preferences.markdownReading = true
+            model.preferences.projects[0].lastContent = FolmiContent.diff.rawValue
+            XCTAssertFalse(model.startsInReader)
+            model.preferences.projects[0].lastContent = FolmiContent.editor.rawValue
+            model.preferences.projects[0].selectedEditorPath = "foo.swift"
+            XCTAssertFalse(model.startsInReader)
+        }
+    }
+
+    func testEarlyProbeIsUsedOnceAndCanBeRetriedOnFailure() async throws {
+        try await withModel(checkEnvironmentOnStartup: true) { model in
+            XCTAssertNotNil(model.initialLoadingMessage)
+            let early = Task<GitEnvironment, Never> { .unavailable(details: "unavailable") }
+            await model.checkGitEnvironment(launchProbe: early) { XCTFail("ran a second probe"); return .ready(version: "duplicate") }
+            XCTAssertNil(model.initialLoadingMessage)
+            XCTAssertTrue(model.gitStartupState.blocksGit)
+            XCTAssertFalse(model.startupResumed)
+            await model.checkGitEnvironment { .ready(version: "git version test") }
+            XCTAssertTrue(model.startupResumed)
+            XCTAssertFalse(model.gitStartupState.blocksGit)
+        }
+    }
+
+    func testLiveStatusReplacesOldLargeIndexAfterAnExternalEdit() async throws {
+        let demo = try await DemoRepository.create()
+        defer { try? FileManager.default.removeItem(at: demo.root.deletingLastPathComponent()) }
+        let repository = GitRepository(url: demo.root, environment: demo.environment)
+        let original = try await repository.load()
+        let files = (0...SnapshotCache.fullLimit).map { FileChange(path: "old/\($0)", indexCode: "?", worktreeCode: "?") }
+        let previous = RepositorySnapshot(root: original.root, branch: original.branch, head: original.head,
+                                          files: files, commits: [], branches: [], remotes: [], fingerprint: "old")
+        try await withModel { model in
+            let dir = model.store.url.deletingLastPathComponent()
+            SnapshotCache.scheduleSave(previous, appDirectory: dir)
+            SnapshotCache.finishWrites()
+            XCTAssertEqual(SnapshotCache.load(root: original.root.path, appDirectory: dir)?.files.count, files.count)
+            try Data("fresh".utf8).write(to: original.root.appendingPathComponent("added.txt"))
+            model.open(original.root, environment: demo.environment, demo: true)
+            for _ in 0..<200 where model.busy || model.snapshot?.fingerprint == "old" {
+                try await Task.sleep(for: .milliseconds(30))
+            }
+            XCTAssertTrue(model.snapshot?.files.contains { $0.path == "added.txt" && $0.revision != nil } == true)
+            XCTAssertFalse(model.snapshot?.files.contains { $0.path.hasPrefix("old/") } == true)
+        }
+    }
+
+    func testRestoredPatchFollowsSavedSelectionAndInvalidatesOnDiskChange() async throws {
+        let demo = try await DemoRepository.create()
+        defer { try? FileManager.default.removeItem(at: demo.root) }
+        let root = try await GitRepository(url: demo.root, environment: demo.environment).load().root
+        let file = root.appendingPathComponent("README.md")
+        try "first\n".write(to: file, atomically: true, encoding: .utf8)
+        try await withModel { model in
+            var project = ProjectPreferences(rootPath: root.path, name: "恢复", isDemo: true, environment: demo.environment)
+            project.selectedChangePath = file.lastPathComponent
+            model.preferences.projects = [project]
+            model.projects = [project]
+            model.preferences.selectedProjectPath = root.path
+            await model.checkGitEnvironment { .ready(version: "test") }
+            for _ in 0..<200 where model.busy { try await Task.sleep(for: .milliseconds(50)) }
+            let patch = try XCTUnwrap(model.fileDiff)
+            XCTAssertEqual(patch.file.path, file.lastPathComponent)
+            XCTAssertEqual(patch.snapshotFingerprint, model.snapshot?.fingerprint)
+            XCTAssertTrue(patch.rawPatch.contains("+first"))
+            try "different text\n".write(to: file, atomically: true, encoding: .utf8)
+            try await model.reload()
+            XCTAssertTrue(model.fileDiff?.rawPatch.contains("+different text") == true)
+            XCTAssertNotEqual(model.fileDiff?.snapshotFingerprint, patch.snapshotFingerprint)
+        }
+    }
+
     func testMissingToolsPreventOpeningAndCreatingRepositoriesAndRetryRecovers() async throws {
         try await withModel { model in
             await model.checkGitEnvironment { .needsCommandLineTools(details: "not installed") }

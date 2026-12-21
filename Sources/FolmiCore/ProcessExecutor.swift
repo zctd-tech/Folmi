@@ -44,7 +44,8 @@ public enum ProcessExecutor {
         timeout: TimeInterval = 60,
         stdoutLimit: Int = 16 * 1_024 * 1_024,
         stderrLimit: Int = 2 * 1_024 * 1_024,
-        keepStdoutTail: Bool = false
+        keepStdoutTail: Bool = false,
+        cancellableGroup: Bool = false
     ) throws -> ProcessExecutionResult {
         guard executable.isFileURL, executable.path.hasPrefix("/"),
               directory.isFileURL, directory.path.hasPrefix("/"),
@@ -105,7 +106,11 @@ public enum ProcessExecutor {
         sigemptyset(&defaults)
         for signal in [SIGPIPE, SIGTERM, SIGINT, SIGQUIT, SIGHUP] { sigaddset(&defaults, signal) }
         try check(posix_spawnattr_setsigdefault(&attributes, &defaults), operation: "设置子进程默认信号")
-        let flags = Int16(POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF)
+        var flags = Int16(POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF)
+        if cancellableGroup {
+            flags |= Int16(POSIX_SPAWN_SETPGROUP)
+            try check(posix_spawnattr_setpgroup(&attributes, 0), operation: "创建命令进程组")
+        }
         try check(posix_spawnattr_setflags(&attributes, flags), operation: "设置启动标记")
         var pid: pid_t = 0
         let argv = [executable.path] + arguments
@@ -120,11 +125,12 @@ public enum ProcessExecutor {
                 message: "\(String(cString: strerror(spawnResult)))（\(spawnResult)）")
         }
         guard pid > 0 else { throw ProcessExecutionError.io("启动未返回有效的进程标识") }
+        let signalTarget = cancellableGroup ? -pid : pid
         var ownsChild = true
         defer {
             if ownsChild {
                 // Only an exceptional path reaches this fallback. Reap this one PID off-thread.
-                _ = Darwin.kill(pid, SIGKILL)
+                _ = Darwin.kill(signalTarget, SIGKILL)
                 let ownedPID = pid
                 DispatchQueue.global(qos: .utility).async {
                     var raw: Int32 = 0
@@ -153,7 +159,7 @@ public enum ProcessExecutor {
             if failure == nil { failure = reason }
             if terminationTime == nil, ownsChild {
                 terminationTime = monotonicSeconds()
-                _ = Darwin.kill(pid, SIGTERM)
+                _ = Darwin.kill(signalTarget, SIGTERM)
             }
         }
 
@@ -203,10 +209,17 @@ public enum ProcessExecutor {
                 }
             }
             let now = monotonicSeconds()
+            if cancellableGroup, Task.isCancelled, ownsChild, terminationTime == nil {
+                // Stop the shell and its foreground children together before a temporary checkout goes away.
+                _ = Darwin.kill(signalTarget, SIGKILL)
+                sentKill = true
+                terminationTime = now
+                failure = .io("自测已取消")
+            }
             if exitStatus == nil, now >= deadline { beginTermination(.timeout) }
             if let terminationTime, exitStatus == nil {
                 if !sentKill, now >= terminationTime + 2 {
-                    _ = Darwin.kill(pid, SIGKILL)
+                    _ = Darwin.kill(signalTarget, SIGKILL)
                     sentKill = true
                 }
                 if now >= terminationTime + 3 { break }

@@ -77,7 +77,7 @@ struct ProjectIconCache: Sendable {
         let general = ["logo.svg", "logo.png", "icon.svg", "icon.png", "assets/logo.*", "assets/icon*.png", "site/assets/icon*.png", "docs/logo.*"]
         let app = "**/AppIcon.appiconset/*.png", mac = "**/*.icns", android = "android/app/src/main/res/mipmap-*/ic_launcher.png"
         let patterns = [app, mac] + web + general + [android]
-        let output = try await CommandRunner.git(["ls-files", "-z", "-s", "--"] + patterns.map { ":(glob,icase)" + $0 },
+        let output = try await CommandRunner.git(["-c", "core.fsmonitor=false", "ls-files", "-z", "-s", "--"] + patterns.map { ":(glob,icase)" + $0 },
                                                  at: root, environment: environment)
         let excluded: Set<String> = ["test", "fixtures", "examples", "vendor", "node_modules", ".build"]
         var groups: [String: [Source]] = [:]
@@ -217,8 +217,8 @@ final class ProjectIcons {
             }.value
             guard let self, !Task.isCancelled else { return }
             if firstLoad {
-                automatic[path] = saved.1
-                if custom[path] == nil { custom[path] = saved.2 }
+                if let image = saved.1 { automatic[path] = image }
+                if let image = saved.2, custom[path] == nil { custom[path] = image }
             }
             let cached = automatic[path] == nil ? nil : saved.0?.source
             if !force, let search = saved.0, Date().timeIntervalSince(search.date) < 24 * 3600,
@@ -234,7 +234,7 @@ final class ProjectIcons {
                     automatic[path] = NSImage(data: png).map(ProjectIconCache.displayImage)
                 } else if source == nil {
                     try? FileManager.default.removeItem(at: cache.autoImage(path))
-                    automatic[path] = nil
+                    if automatic[path] != nil { automatic[path] = nil }
                 }
                 let search = ProjectIconCache.Search(source: source, date: Date())
                 try cache.write(JSONEncoder().encode(search), to: cache.metadata(path))

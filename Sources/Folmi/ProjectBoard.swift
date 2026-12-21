@@ -12,6 +12,7 @@ final class ProjectBoard {
         let path: String
         var name: String
         var branch = ""
+        var organizations: [String] = []
         var changes = 0
         var conflicts = 0
         var unaccepted = 0
@@ -65,10 +66,9 @@ final class ProjectBoard {
     }
     private(set) var rows: [Row] = []
     private(set) var updated: Date?
-    /// A refresh is reading the projects; the rows on screen are from `updated` until it ends.
+    /// Cached rows stay visible while batches of local status arrive.
     private(set) var refreshing = false
     @ObservationIgnored private var task: Task<Void, Never>?
-    @ObservationIgnored private var readingPaths: [String] = []
     @ObservationIgnored private var pendingProjects: [ProjectPreferences]?
     @ObservationIgnored private var eventWatches: [String: AgentEventWatch] = [:]
     @ObservationIgnored private var environments: [String: [String: String]] = [:]
@@ -91,7 +91,8 @@ final class ProjectBoard {
         if row != rows[index] { rows[index] = row }
     }
 
-    private static func patch(_ row: inout Row, snapshot: RepositorySnapshot, inReview: Int) {
+    nonisolated private static func patch(_ row: inout Row, snapshot: RepositorySnapshot, inReview: Int) {
+        row.error = nil
         row.branch = snapshot.branch; row.upstream = snapshot.upstream
         row.ahead = snapshot.ahead; row.behind = snapshot.behind; row.unpushed = snapshot.unpushed
         row.changes = snapshot.files.count; row.inReview = inReview
@@ -125,10 +126,9 @@ final class ProjectBoard {
         let paths = projects.map(\.rootPath)
         if task != nil {
             // A project can be added or removed while Git is still reading the previous list.
-            pendingProjects = paths == readingPaths ? nil : projects
+            pendingProjects = projects
             return
         }
-        readingPaths = paths
         let list = projects.map { ($0.rootPath, $0.name, $0.isDemo ? $0.environment : [:], $0.reviewWatches) }
         let names = Dictionary(projects.map { ($0.rootPath, $0.name) }, uniquingKeysWith: { first, _ in first })
         let listedPaths = Dictionary(paths.map { (RailEntry.canonical($0), $0) }, uniquingKeysWith: { first, _ in first })
@@ -138,6 +138,19 @@ final class ProjectBoard {
         task = Task { [weak self] in
             var result: [Row] = []
             var environments: [String: [String: String]] = [:]
+            if self?.rows.isEmpty == true {
+                let directory = AppFiles.directory
+                let cached = await Task.detached(priority: .utility) {
+                    list.compactMap { path, name, _, _ -> Row? in
+                        guard let state = SnapshotCache.load(root: path, appDirectory: directory) else { return nil }
+                        var row = Row(path: path, name: name)
+                        Self.patch(&row, snapshot: state, inReview: 0)
+                        return row
+                    }
+                }.value
+                if self?.rows.isEmpty == true { self?.rows = cached }
+            }
+            var batch = [Row]()
             for (path, name, environment, watches) in list {
                 let root = URL(fileURLWithPath: path)
                 var row = await Self.read(root: root, name: name, environment: environment)
@@ -145,6 +158,23 @@ final class ProjectBoard {
                     row.inReview = await Task.detached(priority: .utility) { FolmiModel.inReview(root: root, environment: environment, watches: watches) }.value
                 }
                 result.append(row)
+                batch.append(row)
+                if batch.count == 4, let self {
+                    var merged = self.rows
+                    for var item in batch {
+                        if let current = self.currentSnapshot, self.snapshotRevision != startingRevision, current.path == item.path {
+                            Self.patch(&item, snapshot: current.snapshot, inReview: current.inReview)
+                        }
+                        if let index = merged.firstIndex(where: { $0.path == item.path }) {
+                            item.parent = merged[index].parent
+                            item.hookEvent = merged[index].hookEvent
+                            item.acpAttention = merged[index].acpAttention
+                            merged[index] = item
+                        } else { merged.append(item) }
+                    }
+                    self.rows = merged
+                    batch.removeAll()
+                }
                 environments[path] = environment
                 // The main project lists the same worktrees, including this one.
                 if let main = WorktreeInfo.mainRoot(of: path), listedPaths[RailEntry.canonical(main)] != nil { continue }
@@ -166,11 +196,8 @@ final class ProjectBoard {
             }
             guard let self else { return }
             self.task = nil
-            if let next = self.pendingProjects {
-                self.pendingProjects = nil
-                self.refresh(projects: next)
-                return
-            }
+            let next = self.pendingProjects
+            self.pendingProjects = nil
             // An explicitly opened worktree can also be found from its main project. Keep its link and one path ID.
             let groups = Dictionary(grouping: result, by: \.path)
             var seen: Set<String> = []
@@ -204,6 +231,7 @@ final class ProjectBoard {
             self.changedDuringRefresh.removeAll()
             self.rows = result; self.updated = Date(); self.refreshing = false
             for row in result { self.watchEvents(path: row.path) }
+            if let next { self.refresh(projects: next) }
         }
     }
 
@@ -251,7 +279,7 @@ final class ProjectBoard {
     }
 
     private static func status(root: URL, environment: [String: String]) async throws -> String {
-        try await CommandRunner.git(["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=normal"], at: root, environment: environment)
+        try await CommandRunner.git(["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain=v2", "--branch", "-z", "--untracked-files=normal"], at: root, environment: environment)
     }
 
     @discardableResult
@@ -283,8 +311,12 @@ final class ProjectBoard {
         var row = Row(path: root.path, name: name)
         do {
             let text = try await status(root: root, environment: environment)
+            let remotes = try await CommandRunner.git(["remote", "-v"], at: root, environment: environment)
+            row.organizations = Set(remotes.split(separator: "\n").compactMap { line -> String? in
+                let fields = line.split(whereSeparator: \.isWhitespace)
+                return fields.count > 1 ? GitHubRepository(remote: String(fields[1]))?.owner : nil
+            }).sorted()
             if let head = parseStatus(text, into: &row) {
-                let remotes = try await CommandRunner.git(["remote"], at: root, environment: environment)
                 if !remotes.isEmpty {
                     let count = try await CommandRunner.git(GitRepository.unpushedCountArguments(from: head), at: root, environment: environment)
                     row.unpushed = Int(count.trimmingCharacters(in: .whitespacesAndNewlines))
@@ -359,6 +391,7 @@ struct ProjectBoardList: View {
 
 /// ⌘⇧O: all projects and worktrees, who is working and what is waiting.
 struct ProjectOverviewSheet: View {
+    @State private var github = false
     let model: FolmiModel
     @State private var git = false
     @Environment(\.dismiss) private var dismiss
@@ -369,7 +402,9 @@ struct ProjectOverviewSheet: View {
                 ThemedSegmented(options: [(false, "动态"), (true, "Git 状态")], selection: $git)
                 if let updated = model.board.updated { Text("更新于 \(updated.formatted(date: .omitted, time: .shortened))").themedFont(.caption, points: 10).foregroundStyle(.secondary) }
                 Spacer()
-                Button("刷新") { model.board.refresh(projects: model.projects) }.disabled(model.gitStartupState.blocksGit)
+                Button("GitHub…") { github = true }.disabled(model.gitStartupState.blocksGit)
+                ProjectFetchMenu(model: model)
+                Button("刷新本地状态") { model.board.refresh(projects: model.projects) }.disabled(model.gitStartupState.blocksGit)
                 Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction)
             }.padding(14)
             Text("同步状态来自上次取回的记录。刷新只读取本地，点击数字可查看详情。")
@@ -385,6 +420,7 @@ struct ProjectOverviewSheet: View {
                 }
             }
         }
+        .sheet(isPresented: $github) { GitHubDirectorySheet(model: model).folmiSheetStyle() }
         .frame(width: min(900, (NSScreen.main?.visibleFrame.width ?? 1280) - 60), height: 520)
         .onAppear { if !model.gitStartupState.blocksGit { model.board.refresh(projects: model.projects) } }
     }

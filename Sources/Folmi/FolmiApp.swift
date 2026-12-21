@@ -1,4 +1,5 @@
 import AppKit
+import FolmiCore
 import SwiftUI
 
 @MainActor
@@ -51,13 +52,22 @@ struct FolmiApp: App {
     static let mainWindowID = "main"
     @NSApplicationDelegateAdaptor(FolmiAppDelegate.self) private var delegate
     @Environment(\.openWindow) private var openWindow
-    @State private var model = FolmiModel(autoRefresh: true, checkEnvironmentOnStartup: true,
-        terminalService: TerminalService(settingsDirectory: RuntimeOptions.workspaceURL.deletingLastPathComponent(),
-                                         helper: TerminalService.bundledHelper))
+    @State private var model: FolmiModel
+    private let startup: Task<Void, Never>
+
+    init() {
+        // Let Git and snapshot decoding overlap window construction, including SwiftUI's first layout.
+        let probe = Task.detached(priority: .userInitiated) { GitEnvironment.check() }
+        let initial = FolmiModel(autoRefresh: true, checkEnvironmentOnStartup: true,
+            terminalService: TerminalService(settingsDirectory: RuntimeOptions.workspaceURL.deletingLastPathComponent(),
+                                             helper: TerminalService.bundledHelper))
+        _model = State(initialValue: initial)
+        startup = Task { await initial.checkGitEnvironment(launchProbe: probe) }
+    }
 
     var body: some Scene {
         Window("Folmi", id: Self.mainWindowID) {
-            FolmiView(model: model)
+            StartupWindow(model: model)
                 .frame(minWidth: 1080, minHeight: 680)
                 .task {
                     delegate.openMainWindow = { openWindow(id: Self.mainWindowID) }
@@ -72,7 +82,7 @@ struct FolmiApp: App {
                         CommandHoldMonitor.shared.start(model: model)
                         NSApplication.shared.setActivationPolicy(.regular)
                         NSApplication.shared.activate(ignoringOtherApps: true)
-                        if !model.startupResumed { await model.checkGitEnvironment() }
+                        await startup.value
                         model.restoreBackgroundTerminals()
                         model.syncTerminalTabs()
                         if let sheet = RuntimeOptions.present, !model.gitStartupState.blocksGit {
@@ -113,6 +123,22 @@ struct FolmiApp: App {
                 .accessibilityLabel(model.board.attentionCount > 0 ? "Folmi：\(model.board.attentionCount) 个项目需要处理" : "Folmi：都收好了")
         }
         .menuBarExtraStyle(.window)
+    }
+}
+
+/// A stable host keeps the window task and URL handler alive. Build the toolbar, presentations
+/// and repository panes together once the initial selection is known.
+private struct StartupWindow: View {
+    let model: FolmiModel
+
+    var body: some View {
+        if let status = model.initialLoadingMessage {
+            ProgressView(status)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .preferredColorScheme(model.colorScheme)
+        } else {
+            FolmiView(model: model)
+        }
     }
 }
 

@@ -39,6 +39,9 @@ extension FolmiModel {
         if editors.contains(where: { RailEntry.canonical($0.key) == path && $0.value.hasUnsavedChanges }) {
             return "这个工作树还有未保存的编辑草稿，请先保存。"
         }
+        if agentSessions.contains(where: { $0.isBusy && RailEntry.canonical($0.root.path) == path }) {
+            return "这个工作树的 AI 会话还在运行，请先完成或停止。"
+        }
         if let project = projects.first(where: { RailEntry.canonical($0.rootPath) == path }) {
             do {
                 let sessions = try backgroundTerminals(in: project.rootPath)
@@ -155,6 +158,8 @@ struct WorktreesSheet: View {
     @Bindable var model: FolmiModel
     @Environment(\.dismiss) private var dismiss
     @State private var confirming: [WorktreeStatus]?
+    @State private var comparing = false
+    @State private var creating = false
     @State private var reviewing: WorktreeStatus?
 
     var body: some View {
@@ -163,9 +168,16 @@ struct WorktreesSheet: View {
         let idle = others.filter { !$0.hasWork }.sorted(by: Self.newestFirst)
         let removable = idle.filter(\.canRemove)
         VStack(alignment: .leading, spacing: 12) {
-            Text("工作树").themedFont(.title3.weight(.semibold), points: 15)
+            HStack {
+                Text("工作树").themedFont(.title3.weight(.semibold), points: 15)
+                Spacer()
+                Button("比较未提交改动…") { comparing = true }.disabled(model.busy || others.isEmpty)
+                Button("新建任务…") { creating = true }.disabled(model.busy || model.snapshot?.head == nil)
+                    .help(model.snapshot?.head == nil ? "请先创建首次提交" : "在独立目录从指定分支或提交开始")
+            }
             Text("同一个仓库检出在别的文件夹里的副本，多是 Codex、Claude Code 并行干活时建的。每个文件夹有自己的改动，打开后在那里验收。")
                 .themedFont(.caption, points: 10).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            TaskScopeNotice(model: model, turn: nil)
             List {
                 if others.isEmpty {
                     Text("这个仓库没有别的工作树。").foregroundStyle(.secondary)
@@ -189,6 +201,16 @@ struct WorktreesSheet: View {
         .padding(20)
         .frame(width: 640, height: 480)
         .task { await model.loadWorktrees(force: true) }
+        .sheet(isPresented: $comparing) {
+            if let repository = model.repository {
+                WorktreeOverlapSheet(model: model, repository: repository, trees: model.worktrees.map(\.info)).folmiSheetStyle()
+            }
+        }
+        .sheet(isPresented: $creating) {
+            if let repository = model.repository, let snapshot = model.snapshot {
+                TaskCheckoutSheet(model: model, repository: repository, snapshot: snapshot).folmiSheetStyle()
+            }
+        }
         .sheet(item: $reviewing) { status in
             if let repository = model.repository {
                 WorktreeReviewSheet(model: model, repository: repository, source: status)

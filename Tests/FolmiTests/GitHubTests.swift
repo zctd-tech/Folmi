@@ -5,6 +5,45 @@ import FolmiCore
 @testable import Folmi
 
 final class GitHubCLITests: XCTestCase {
+    func testDirectoryCopiesNoOverwriteAndPartialReviewFailures() async throws {
+        let fixture = try GitHubFixture()
+        defer { fixture.remove() }
+        let directory = GitHubDirectory(executable: fixture.gh, root: fixture.dir)
+        let repos = try await directory.repositories()
+        XCTAssertEqual(repos.map(\.argument), ["github.com/team/app", "github.com/personal/app"])
+        let first = try XCTUnwrap(repos.first)
+        let copy = try await directory.clone(first, into: fixture.dir)
+        do { _ = try await directory.clone(first, into: fixture.dir); XCTFail() } catch {}
+        let another = fixture.dir.appendingPathComponent("other")
+        try FileManager.default.copyItem(at: copy, to: another)
+        let local = try await GitHubDirectory.copies(in: [copy, another].map { .init(rootPath: $0.path, name: "app") })
+        XCTAssertEqual(local.paths[first.argument]?.count, 2)
+        XCTAssertNil(local.paths[repos.last!.argument])
+        try fixture.write("summaries", "")
+        let cli = try await fixture.cli()
+        let reviews = try await cli.reviewSummaries()
+        XCTAssertEqual(reviews.first?.comments.count, 3)
+        XCTAssertEqual(reviews.first?.pr.failedChecks.count, 1)
+        try fixture.write("comment-denied", "")
+        let partial = try await cli.reviewSummaries()
+        XCTAssertNotNil(partial.first?.problem)
+        XCTAssertEqual(partial.first?.pr.failedChecks.first?.title, "test")
+        try fixture.write("logged-out", "")
+        do { _ = try await directory.repositories(); XCTFail() } catch { XCTAssertTrue(error.localizedDescription.contains("登录")) }
+    }
+
+    func testActiveLoginUsesTheTargetHostAndNeverFallsBackToOwner() async throws {
+        let fixture = try GitHubFixture()
+        defer { fixture.remove() }
+        let cli = try await fixture.cli()
+        let account = await cli.activeLogin()
+        XCTAssertEqual(account, "other-user")
+        XCTAssertTrue(try fixture.calls().contains("api|user|--hostname|github.com|--jq|.login"))
+        try fixture.write("logged-out", "")
+        let missing = await cli.activeLogin()
+        XCTAssertNil(missing)
+    }
+
     func testRemoteFormatsAndInstallOrLoginReasons() async throws {
         let fixture = try GitHubFixture()
         defer { fixture.remove() }
@@ -441,9 +480,17 @@ private struct GitHubFixture {
             [ "$3" = '--hostname' ]
             if [ -f "$dir/logged-out" ]; then printf 'You are not logged into this host.\n' >&2; exit 1; fi
             case "$4" in github.com|ghe.example.test) ;; *) exit 1;; esac ;;
+          'api user/repos?per_page=100&sort=updated') printf 'team/app\npersonal/app\n' ;;
+          'repo clone') /usr/bin/git init --template= -q "$4"; /usr/bin/git -C "$4" remote add origin git@github.com:Team/App.git ;;
+          'api user') [ ! -f "$dir/logged-out" ] || exit 1; printf '%s\n' 'other-user' ;;
           'repo view') printf '%s\n' '{"defaultBranchRef":{"name":"main"}}' ;;
           'api repos/team/app/git/ref/heads/main') /bin/cat "$dir/base" ;;
-          'pr list') printf '%s\n' '[{"number":17,"isCrossRepository":true},{"number":42,"isCrossRepository":false}]' ;;
+          'pr list')
+            if [ -f "$dir/summaries" ]; then
+              printf '%s\n' '[{"number":42,"title":"Review","url":"https://github.com/team/app/pull/42","state":"OPEN","isDraft":false,"headRefOid":"abc123","statusCheckRollup":[{"name":"test","conclusion":"FAILURE"}]}]'
+              exit 0
+            fi
+            printf '%s\n' '[{"number":17,"isCrossRepository":true},{"number":42,"isCrossRepository":false}]' ;;
           'pr view')
             if [ -f "$dir/pr-error" ]; then printf 'rate limited\n' >&2; exit 1; fi
             if [ ! -f "$dir/open" ]; then printf 'no pull requests found for branch "feat/new-pr"\n' >&2; exit 1; fi
@@ -455,6 +502,7 @@ private struct GitHubFixture {
             /usr/bin/touch "$dir/open"
             printf 'https://github.com/team/app/pull/42\n' ;;
           'api graphql')
+            if [ -f "$dir/comment-denied" ]; then echo denied >&2; exit 1; fi
             case "$*" in
               *cursor=more-replies*) printf '%s\n' '{"data":{"node":{"comments":{"pageInfo":{"hasNextPage":false},"nodes":[{"id":"c2","author":null,"body":"This is a reply."}]}}}}' ;;
               *cursor=more-threads*) printf '%s\n' '{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[{"id":"t3","isResolved":false,"isOutdated":true,"path":"two.swift","line":null,"originalLine":7,"comments":{"pageInfo":{"hasNextPage":false},"nodes":[{"id":"c3","author":{"login":"bob"},"body":"Old location."}]}}]}}}}}' ;;

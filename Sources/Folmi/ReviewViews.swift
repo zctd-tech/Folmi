@@ -334,6 +334,12 @@ struct CommitCheckView: View {
             Label("提交前检查：正在看暂存的内容…", systemImage: "hourglass")
                 .themedFont(.caption.weight(.semibold), points: 10).foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
+        } else if let check = model.commitCheck, !check.stagedHunksComplete {
+            VStack(alignment: .leading, spacing: 4) {
+                Label("检查未完成", systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+                Text(check.problem ?? "暂存差异超过 2 MB，读完后才能提交。").lineLimit(3)
+                Button("继续检查", action: model.continueCommitCheck).disabled(model.busy)
+            }.font(.caption).frame(maxWidth: .infinity, alignment: .leading)
         } else if let check = model.commitCheck, !check.findings.isEmpty || !model.unreviewedStaged.isEmpty {
             let unreviewed = model.unreviewedStaged
             let paths = unreviewed.keys.sorted()

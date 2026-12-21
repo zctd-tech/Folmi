@@ -81,7 +81,7 @@ extension FolmiModel {
             errorMessage = blocker
             return
         }
-        if case let .linkedCheckout(info, false) = entry.step, let blocker = checkoutInUse(info) {
+        if let info = entry.step.checkoutToRemove, let blocker = checkoutInUse(info) {
             errorMessage = blocker
             return
         }
@@ -98,7 +98,7 @@ extension FolmiModel {
                 let next = UndoEntry(title: entry.title, step: inverse, expected: expected, seenKeys: entry.seenKeys)
                 if undo { self.redoStacks[key, default: []].append(next) } else { self.undoStacks[key, default: []].append(next) }
                 self.syncUndoLabels()
-                if case .linkedCheckout = entry.step {
+                if entry.step.checkoutToRemove != nil || inverse.checkoutToRemove != nil {
                     Task { await self.loadWorktrees(force: true) }
                 }
                 if !entry.seenKeys.isEmpty {
@@ -498,13 +498,13 @@ extension FolmiModel {
     }
     /// Loads the neighbours of the selected change so the next ↓ shows at once.
     func prefetchNeighbours(of id: String?) {
-        prefetchTaskValue?.cancel()
+        backgroundWork.cancel(.neighbours)
         guard let id else { return }
         let request = diffRequest
         // The active patch and its list update get the frame before speculative reads start.
         PerfLog.afterFrame { [weak self] in
             guard let self, self.diffRequest == request else { return }
-            self.prefetchTaskValue = Task(priority: .utility) { [weak self] in
+            self.backgroundWork.schedule(.neighbours) { [weak self] in
                 guard let self, !Task.isCancelled, self.diffRequest == request else { return }
                 let files = self.visibleFiles
                 guard let index = files.firstIndex(where: { $0.id == id }) else { return }

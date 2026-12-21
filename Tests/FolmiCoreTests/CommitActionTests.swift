@@ -41,6 +41,129 @@ final class CommitActionTests: XCTestCase {
     private func head(_ f: ActionFixture) throws -> String { try f.git(["rev-parse", "HEAD"]).trimmingCharacters(in: .whitespacesAndNewlines) }
     private func fingerprint(_ f: ActionFixture) async throws -> String { try await f.repo.load().fingerprint }
 
+    func testVerifyDivergentBranchesAndRejectConflictWithoutSwitching() async throws {
+        let f = try ActionFixture()
+        try f.initial()
+        try f.git(["switch", "-c", "feature"])
+        try f.write("feature.txt", "feature\n")
+        try f.git(["add", "feature.txt"])
+        try f.git(["commit", "-m", "feature"])
+        try f.git(["switch", "main"])
+        try f.write("main.txt", "main\n")
+        try f.git(["add", "main.txt"])
+        try f.git(["commit", "-m", "main"])
+        try f.write("sample.txt", "keep local\n")
+        let before = try await f.repo.load()
+        let plan = try await f.repo.verification(.merge, reference: "feature", expectedFingerprint: before.fingerprint)
+        let root = try await f.repo.withVerificationDirectory(plan) { root in
+            XCTAssertEqual(try String(contentsOf: root.appendingPathComponent("main.txt")), "main\n")
+            XCTAssertEqual(try String(contentsOf: root.appendingPathComponent("feature.txt")), "feature\n")
+            XCTAssertFalse(try String(contentsOf: root.appendingPathComponent("sample.txt")).contains("keep local"))
+            return root
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.path))
+        let after = try await f.repo.load()
+        XCTAssertEqual(after.fingerprint, before.fingerprint)
+        XCTAssertEqual(try f.read("sample.txt"), "keep local\n")
+        try f.git(["add", "sample.txt"])
+        try f.git(["commit", "-m", "local edit"])
+        try f.git(["switch", "feature"])
+        try f.write("sample.txt", "other edit\n")
+        try f.git(["add", "sample.txt"])
+        try f.git(["commit", "-m", "other edit"])
+        let current = try await f.repo.load()
+        do {
+            _ = try await f.repo.verification(.merge, reference: "main", expectedFingerprint: current.fingerprint)
+            XCTFail("conflicting preview")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("冲突")) }
+        XCTAssertEqual(try f.read("sample.txt"), "other edit\n")
+        XCTAssertEqual(try f.git(["status", "--porcelain"]), "")
+    }
+
+    func testStageOnlyOneGroupAndRecheckRemainingHunk() async throws {
+        let f = try ActionFixture()
+        let original = (1...30).map { "line \($0)\n" }.joined()
+        try f.initial("sample.txt", original)
+        let modified = original.replacingOccurrences(of: "line 1\n", with: "a\n").replacingOccurrences(of: "line 30\n", with: "b\n")
+        try f.write("sample.txt", modified)
+        let state = try await f.repo.load()
+        let parts = try await f.repo.exportPatch(state.files, area: .working, expectedFingerprint: state.fingerprint).parts
+        XCTAssertEqual(parts.count, 2)
+        let first = try XCTUnwrap(parts.first), second = try XCTUnwrap(parts.last)
+        try await f.repo.stageGroup(state.files, parts: [first.path: [first.contentKey]], expectedFingerprint: state.fingerprint)
+        XCTAssertTrue(try f.index().hasPrefix("a\n"))
+        XCTAssertTrue(try f.index().hasSuffix("line 30\n"))
+        XCTAssertEqual(try f.read("sample.txt"), modified)
+        try f.git(["commit", "-m", "only first"])
+        let rest = try await f.repo.load()
+        let remaining = try await f.repo.exportPatch(rest.files, area: .working, expectedFingerprint: rest.fingerprint)
+        XCTAssertEqual(remaining.parts.map(\.contentKey), [second.contentKey])
+        try f.write("sample.txt", modified + "external\n")
+        do {
+            try await f.repo.stageGroup(rest.files, parts: [second.path: [second.contentKey]], expectedFingerprint: rest.fingerprint)
+            XCTFail()
+        } catch {}
+        XCTAssertEqual(try f.git(["diff", "--cached"]), "")
+    }
+
+    func testUncommittedWorktreeOverlapUsesTemporaryTrees() async throws {
+        let f = try ActionFixture()
+        try f.initial()
+        let peer = f.directory.deletingLastPathComponent().appendingPathComponent("peer")
+        try f.git(["worktree", "add", "-b", "other", peer.path])
+        let trees = try await f.repo.worktrees()
+        let file = peer.appendingPathComponent("sample.txt")
+        try f.write("sample.txt", "mine\ntwo\nthree\nfour\nfive\nsix\n")
+        try "one\ntwo\nthree\nfour\nfive\nother\n".write(to: file, atomically: true, encoding: .utf8)
+        let separate = try await f.repo.overlaps(trees[0], trees[1])
+        XCTAssertEqual(separate.first?.risk, .shared)
+        try "other\ntwo\nthree\nfour\nfive\nsix\n".write(to: file, atomically: true, encoding: .utf8)
+        let overlap = try await f.repo.overlaps(trees[0], trees[1])
+        XCTAssertEqual(overlap.first?.risk, .conflict)
+        XCTAssertTrue(overlap.first?.right.contains("+other") == true)
+        try FileManager.default.removeItem(at: file)
+        let deleted = try await f.repo.overlaps(trees[0], trees[1])
+        XCTAssertEqual(deleted.first?.risk, .unknown)
+        XCTAssertEqual(try f.git(["diff", "--cached"]), "")
+        XCTAssertEqual(try f.git(["-C", peer.path, "diff", "--cached"]), "")
+        try f.git(["-C", peer.path, "restore", "--", "sample.txt"])
+        try f.git(["-C", peer.path, "mv", "sample.txt", "renamed.txt"])
+        let renamed = try await f.repo.overlaps(trees[0], trees[1])
+        XCTAssertEqual(renamed.first?.risk, .unknown)
+    }
+
+    func testIndependentTasksRecheckAndUndo() async throws {
+        let f = try ActionFixture()
+        try f.initial()
+        try f.write("sample.txt", "keep\n")
+        try f.write(".env", "private")
+        try f.write(".local", "other")
+        let before = try await fingerprint(f)
+        let base = try head(f)
+        let dir = f.directory.deletingLastPathComponent()
+        let a = try await f.repo.planTask(base: "main", branch: "task/a", directory: dir.appendingPathComponent("a"), copying: [".env"], expectedFingerprint: before)
+        let undo = try await f.repo.createTask(a)
+        let b = try await f.repo.planTask(base: base, branch: "task/b", directory: dir.appendingPathComponent("b"), copying: [], expectedFingerprint: before)
+        _ = try await f.repo.createTask(b)
+        XCTAssertEqual(try f.read("sample.txt"), "keep\n")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dir.appendingPathComponent("b/.env").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dir.appendingPathComponent("a/.local").path))
+        let copy = dir.appendingPathComponent("a/.env")
+        XCTAssertEqual(try String(contentsOf: copy), "private")
+        try "changed".write(to: copy, atomically: false, encoding: .utf8)
+        do { _ = try await f.repo.undo(undo); XCTFail() } catch {}
+        XCTAssertEqual(try String(contentsOf: copy), "changed")
+        try "private".write(to: copy, atomically: false, encoding: .utf8)
+        let redo = try await f.repo.undo(undo)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: a.info.path))
+        _ = try await f.repo.undo(redo)
+        XCTAssertEqual(try String(contentsOf: copy), "private")
+        let c = try await f.repo.planTask(base: base, branch: "task/c", directory: dir.appendingPathComponent("c"), copying: [], expectedFingerprint: before)
+        try f.write("sample.txt", "changed again")
+        do { _ = try await f.repo.createTask(c); XCTFail() } catch {}
+        XCTAssertFalse(FileManager.default.fileExists(atPath: c.info.path))
+    }
+
     func testBrowseDeletedFileAndSymlinkAtOldCommit() async throws {
         let f = try ActionFixture()
         let path = "旧目录/old\tname.txt"

@@ -242,7 +242,7 @@ enum PerfLog {
         if measuringUI {
             switch name {
             case "allChanges.open", "allChanges.refreshFrame", "history.open", "history.select", "history.filter",
-                 "editor.keystroke", "editor.highlight", "reader.update": break
+                 "editor.keystroke", "editor.highlight", "reader.update", "editor.scrollFrame": break
             default: return
             }
         }
@@ -340,6 +340,14 @@ enum PerfLog {
             interval("switch.reader", since: pending.start, detail: "\(pending.label) \(path) \(bytes)B")
         }
     }
+    static func logPeakMemory() {
+        guard enabled else { return }
+        var usage = rusage()
+        if getrusage(RUSAGE_SELF, &usage) == 0 {
+            write("memory.peakMiB", Double(usage.ru_maxrss) / 1_048_576)
+        }
+    }
+
     static func note(_ name: String, _ detail: String) {
         guard enabled, !measuringUI || ["error", "editor.fixture", "reader.fixture", "reader.applyFailed"].contains(name) else { return }
         write(name, 0, detail: detail.replacingOccurrences(of: "\n", with: " "))

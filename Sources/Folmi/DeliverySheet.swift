@@ -55,6 +55,7 @@ struct DeliverySheet: View {
             if let draft = model.visibleGitHubDraft, draft.created == nil,
                let binding = Binding($model.githubDraft) {
                 VStack(alignment: .leading, spacing: 12) {
+                    IdentityPreview(model: model, action: .pullRequest(draft))
                     GitHubDraftView(draft: binding, busy: model.busy, canSubmit: model.canSubmitGitHubDraft) {
                         Task { await model.createGitHubPullRequest() }
                     }
@@ -135,6 +136,7 @@ struct DeliverySheet: View {
                 }
                 .disabled(model.busy)
             } else {
+                IdentityPreview(model: model, action: .push)
                 HStack(alignment: .top, spacing: 14) {
                     VStack(alignment: .leading, spacing: 5) {
                         Text("远程").themedFont(.caption, points: 10).foregroundStyle(.secondary)

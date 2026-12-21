@@ -140,13 +140,16 @@ struct ChangeListInput: Sendable {
     let fingerprint: String
     let staged: ChangeListTree
     let working: ChangeListTree
+    let conflicts: Int
+    let exclusion: CommitExclusion
 
     static func prepare(_ snapshot: RepositorySnapshot) async -> Self? {
         guard snapshot.files.count > ChangeListRow.automaticGroupingThreshold else { return nil }
         return await Task.detached(priority: .userInitiated) {
             Self(root: snapshot.root, fingerprint: snapshot.fingerprint,
                  staged: ChangeListTree(snapshot.files.filter(\.hasStaged)),
-                 working: ChangeListTree(snapshot.files.filter(\.hasWorking)))
+                 working: ChangeListTree(snapshot.files.filter(\.hasWorking)),
+                 conflicts: snapshot.files.count(where: \.isConflict), exclusion: CommitExclusion.make(snapshot.files))
         }.value
     }
 }

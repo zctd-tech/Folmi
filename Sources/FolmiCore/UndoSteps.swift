@@ -7,6 +7,8 @@ import Foundation
 public enum UndoStep: Sendable, Equatable {
     /// Work-tree files as they were, including links and paths that did not exist.
     case worktree([WorktreeFile])
+    case localExclude(restore: WorktreeFile, expected: WorktreeFile)
+    case taskCopies(WorktreeInfo, [WorktreeFile], restore: Bool)
     case linkedCheckout(WorktreeInfo, restore: Bool)
     /// Index entries as they were; `entry == nil` means the path was not in the index.
     case index([IndexSnapshot])
@@ -35,13 +37,22 @@ public enum UndoStep: Sendable, Equatable {
     /// Several steps that undo together, newest last.
     case group([UndoStep])
 
+    public var checkoutToRemove: WorktreeInfo? {
+        switch self {
+        case let .linkedCheckout(info, false): info
+        case let .group(steps): steps.compactMap(\.checkoutToRemove).first
+        default: nil
+        }
+    }
+
     public var paths: [String] {
         switch self {
+        case .localExclude: return []
         case .worktree(let files): return files.map(\.path)
         case .index(let entries): return entries.map(\.path)
         case .move(let restore, let current): return [restore, current]
         case .trash(let path, _): return [path]
-        case .head, .reset, .stash, .ref, .renameBranch, .branchSwitch, .remote, .linkedCheckout: return []
+        case .head, .reset, .stash, .ref, .renameBranch, .branchSwitch, .remote, .linkedCheckout, .taskCopies: return []
         case .group(let steps): return steps.flatMap(\.paths)
         }
     }
@@ -187,9 +198,10 @@ extension GitRepository {
     /// The same paths captured again now, to tell whether anything touched them since a step was recorded.
     public func recapture(_ step: UndoStep) async throws -> UndoStep {
         switch step {
+        case let .localExclude(restore, _): return .localExclude(restore: restore, expected: try localExclude())
         case .worktree(let files): return try await captureWorktree(files.map(\.path), allowLargeFiles: true)
         case .index(let entries): return try await captureIndex(entries.map(\.path))
-        case .head, .reset, .stash, .ref, .renameBranch, .branchSwitch, .move, .trash, .remote, .linkedCheckout: return step
+        case .head, .reset, .stash, .ref, .renameBranch, .branchSwitch, .move, .trash, .remote, .linkedCheckout, .taskCopies: return step
         case .group(let steps):
             var result: [UndoStep] = []
             for step in steps { result.append(try await recapture(step)) }
@@ -230,6 +242,8 @@ extension GitRepository {
     /// Restores what `step` recorded and returns the step that puts back what was there just before.
     public func undo(_ step: UndoStep) async throws -> UndoStep {
         switch step {
+        case let .localExclude(restore, expected): return try restoreLocalExclude(restore, expected: expected)
+        case let .taskCopies(info, files, restore): return try undoTaskCopies(info, files, restore: restore)
         case let .linkedCheckout(info, restore): return try undoCheckout(info, restore: restore)
         case .worktree(let files):
             let root = try runner().directory

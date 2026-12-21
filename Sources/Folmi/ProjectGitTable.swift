@@ -70,6 +70,7 @@ struct ProjectGitTable: View {
                     if rows.isEmpty { Text(model.board.refreshing ? "正在读取项目…" : "没有匹配的项目").padding().foregroundStyle(.secondary) }
                     ForEach(rows) { row in
                         tableRow(row)
+                        ProjectFetchResult(model: model, path: row.parent ?? row.path)
                         Divider()
                     }
                 }

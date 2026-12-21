@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import CryptoKit
 
 /// A deliberately small lexical highlighter. It does not provide parsing, LSP or semantic diagnostics.
 enum SyntaxLanguage: String, Sendable, CaseIterable {
@@ -73,7 +74,41 @@ struct SyntaxHighlightResult: Sendable {
     let isLimited: Bool
 }
 
+/// NSCache synchronizes access. A token result is immutable and contains no display or project state.
+private final class DocumentTokenCache: @unchecked Sendable {
+    final class Value {
+        let result: SyntaxHighlightResult
+        init(_ result: SyntaxHighlightResult) { self.result = result }
+    }
+    let entries = NSCache<NSData, Value>()
+    init() {
+        entries.countLimit = 32
+        entries.totalCostLimit = 8 * 1024 * 1024
+    }
+}
+
 enum SyntaxTokenizer {
+    private static let cache = DocumentTokenCache()
+
+    /// Full document loads share tokens across worktrees. Incremental edits keep the local scan.
+    static func document(_ text: String, language: SyntaxLanguage) -> SyntaxHighlightResult? {
+        guard !Task.isCancelled else { return nil }
+        guard language != .plainText, text.utf8.count <= 512 * 1024 else {
+            return tokenize(text, language: language, isCancelled: { Task.isCancelled })
+        }
+        var digest = SHA256()
+        digest.update(data: Data(language.rawValue.utf8))
+        digest.update(data: Data([0]))
+        digest.update(data: Data(text.utf8))
+        let key = Data(digest.finalize()) as NSData
+        if let cached = cache.entries.object(forKey: key) { return cached.result }
+        guard let result = tokenize(text, language: language, isCancelled: { Task.isCancelled }),
+              !Task.isCancelled else { return nil }
+        cache.entries.setObject(DocumentTokenCache.Value(result), forKey: key,
+                                cost: result.tokens.count * MemoryLayout<SyntaxToken>.stride + 128)
+        return result
+    }
+
     // Bound both scanning and AppKit attribute work even for a 2 MiB editable document.
     static let maximumUTF16Count = 192 * 1_024
     static let maximumTokens = 16_000
@@ -434,7 +469,9 @@ final class EditorSyntaxHighlighter {
                                                                           previous: previous.result, isCancelled: { Task.isCancelled }) {
                         return Scan(result: update.result, update: update)
                     }
-                    return SyntaxTokenizer.tokenize(snapshot, language: language, isCancelled: { Task.isCancelled }).map {
+                    let full = previous == nil ? SyntaxTokenizer.document(snapshot, language: language)
+                        : SyntaxTokenizer.tokenize(snapshot, language: language, isCancelled: { Task.isCancelled })
+                    return full.map {
                         Scan(result: $0, update: nil)
                     }
                 }
@@ -442,7 +479,7 @@ final class EditorSyntaxHighlighter {
             self.scanning = work
             let scan = await work.value
             guard !Task.isCancelled, self.revision == expectedRevision,
-                  let scan, let editor = self.editor, editor.string == snapshot, !editor.hasMarkedText() else { return }
+                  let scan, let editor = self.editor, editor.string.utf8.elementsEqual(snapshot.utf8), !editor.hasMarkedText() else { return }
             Perf.measure("Syntax apply") {
                 SyntaxHighlightApplier.apply(scan.result, to: editor, presentation: self.presentation, effectiveDark: self.effectiveDark,
                                              update: scan.update, resetPresentation: previous == nil || language == .markdown)

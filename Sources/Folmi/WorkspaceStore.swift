@@ -80,6 +80,13 @@ struct ProjectPreferences: Codable, Identifiable, Equatable {
     /// How many times each start command was run from 服务, by `LaunchCommand.id`; the most used comes first.
     var launchCounts: [String: Int] = [:]
     var customIcon: ProjectIcon?
+    var checks: [ProjectCheck] = []
+    var developmentTask: DevelopmentTask?
+    var expectedIdentities: [String: String] = [:]
+    var lastFetchSuccess: Date?
+    var projectGroup = ""
+    var pinned = false
+    var organizations: [String] = []
     /// The history page's branches: "focus" (current branch, its upstream and main), "all", or "custom" with
     /// `historyRefs` (full ref names the user picked in the branch list).
     var historyMode: String?
@@ -109,6 +116,7 @@ struct ProjectPreferences: Codable, Identifiable, Equatable {
         case terminalDirectories, terminalSessionIDs, reviewedLines, lastContent, selectedChangePath, largeRepository, largeRepositoryDeclined, reviewWatches
         case reviewCheckpoint
         case editorColumns, terminalColumns, linkedProjects, launchCommands, launchCounts, lastDeliveryKind, customIcon
+        case checks, developmentTask, expectedIdentities, lastFetchSuccess, projectGroup, pinned, organizations
         case historyMode, historyRefs, historyBranchListHidden
     }
 
@@ -142,6 +150,13 @@ struct ProjectPreferences: Codable, Identifiable, Equatable {
         linkedProjects = (try? values.decodeIfPresent([String].self, forKey: .linkedProjects)) ?? []
         launchCommands = (try? values.decodeIfPresent([LaunchCommand].self, forKey: .launchCommands)) ?? []
         launchCounts = (try? values.decodeIfPresent([String: Int].self, forKey: .launchCounts)) ?? [:]
+        checks = try values.decodeIfPresent([ProjectCheck].self, forKey: .checks) ?? []
+        developmentTask = try values.decodeIfPresent(DevelopmentTask.self, forKey: .developmentTask)
+        expectedIdentities = try values.decodeIfPresent([String: String].self, forKey: .expectedIdentities) ?? [:]
+        lastFetchSuccess = try values.decodeIfPresent(Date.self, forKey: .lastFetchSuccess)
+        projectGroup = try values.decodeIfPresent(String.self, forKey: .projectGroup) ?? ""
+        pinned = try values.decodeIfPresent(Bool.self, forKey: .pinned) ?? false
+        organizations = try values.decodeIfPresent([String].self, forKey: .organizations) ?? []
         customIcon = try? values.decodeIfPresent(ProjectIcon.self, forKey: .customIcon)
         lastDeliveryKind = try? values.decodeIfPresent(DeliveryKind.self, forKey: .lastDeliveryKind)
         historyMode = try? values.decodeIfPresent(String.self, forKey: .historyMode)
@@ -151,6 +166,7 @@ struct ProjectPreferences: Codable, Identifiable, Equatable {
 }
 
 struct WorkspacePreferences: Codable, Equatable {
+    var rail = ProjectRailSettings()
     var version: Int = 1
     var projects: [ProjectPreferences] = []
     var selectedProjectPath: String?
@@ -190,7 +206,7 @@ struct WorkspacePreferences: Codable, Equatable {
     /// The global shortcut that opens 随手记.
     var ideaHotKey: IdeaHotKey = .standard
 
-    private enum CodingKeys: String, CodingKey { case version, projects, selectedProjectPath, showTerminal, keepTerminalsRunning, terminalQuitNoticeSuppressed, editorFontSize, appearance, editorFontFamily, editorLineHeight, editorTabSize, editorWrapLines, editorLineBlame, markdownOutline, paneLayout, theme, glassSurfaces, markdownFontFamily, markdownFontSize, markdownReadingWidth, markdownOutlineWidth, markdownReading, markdownDiffRendered, unifiedDiff, diffLayout, foldWhitespace, companionMotion, ideaHotKey }
+    private enum CodingKeys: String, CodingKey { case rail, version, projects, selectedProjectPath, showTerminal, keepTerminalsRunning, terminalQuitNoticeSuppressed, editorFontSize, appearance, editorFontFamily, editorLineHeight, editorTabSize, editorWrapLines, editorLineBlame, markdownOutline, paneLayout, theme, glassSurfaces, markdownFontFamily, markdownFontSize, markdownReadingWidth, markdownOutlineWidth, markdownReading, markdownDiffRendered, unifiedDiff, diffLayout, foldWhitespace, companionMotion, ideaHotKey }
 
     init(version: Int = 1, projects: [ProjectPreferences] = [], selectedProjectPath: String? = nil,
          showTerminal: Bool = false, editorFontSize: Double = 13, appearance: FolmiAppearance = .system,
@@ -210,6 +226,7 @@ struct WorkspacePreferences: Codable, Equatable {
 
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
+        rail = (try? values.decode(ProjectRailSettings.self, forKey: .rail)) ?? ProjectRailSettings()
         version = try values.decodeIfPresent(Int.self, forKey: .version) ?? 1
         projects = try values.decodeIfPresent([ProjectPreferences].self, forKey: .projects) ?? []
         selectedProjectPath = try values.decodeIfPresent(String.self, forKey: .selectedProjectPath)

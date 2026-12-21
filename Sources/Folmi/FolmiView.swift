@@ -75,6 +75,9 @@ struct FolmiView: View {
 
     private var workspaceSheets: some View {
         workspaceWindow
+        .sheet(item: $model.projectImport) { request in
+            ImportProjectsSheet(model: model, request: request).folmiSheetStyle()
+        }
         .sheet(isPresented: $model.showDelivery) {
             DeliverySheet(model: model).folmiSheetStyle()
         }
@@ -94,6 +97,11 @@ struct FolmiView: View {
         }
         .sheet(isPresented: $model.showHooksSetup) { HooksSetupSheet(model: model).folmiSheetStyle() }
         .sheet(isPresented: $model.showMemory) { MemorySheet(model: model).folmiSheetStyle() }
+        .sheet(isPresented: $model.showChecks) {
+            if let repository = model.repository, let snapshot = model.snapshot {
+                ProjectChecksSheet(model: model, repository: repository, snapshot: snapshot).folmiSheetStyle()
+            }
+        }
         .sheet(isPresented: $model.showWorktrees) { WorktreesSheet(model: model).folmiSheetStyle() }
         .sheet(isPresented: $model.showRemotes) { RemotesSheet(model: model).folmiSheetStyle() }
         .sheet(isPresented: $model.showOverview) { ProjectOverviewSheet(model: model).folmiSheetStyle() }
@@ -233,10 +241,8 @@ private struct BranchMenu: View {
                     .disabled(model.branchSwitchBlocker != nil)
                     .help(model.branchSwitchBlocker ?? "查看已取回的远端分支")
                 }
-                if !model.otherWorktrees.isEmpty {
-                    Divider()
-                    Button("工作树（\(model.otherWorktrees.count)）…") { model.showWorktrees = true }
-                }
+                Divider()
+                Button("工作树（\(model.otherWorktrees.count)）…") { model.showWorktrees = true }
                 if !snapshot.branches.isEmpty {
                     Divider()
                     Menu("改名分支") {
@@ -286,8 +292,6 @@ private struct FolmiMain: View {
     /// Not observed here on purpose (plain @State): a drag re-renders only the size boxes, never this body.
     @State private var paneSizes = PaneSizes()
     @State private var treeQuery = ""
-    /// An explicit choice takes precedence over the theme's default for the current window width.
-    @State private var projectNamesExpanded: Bool?
     @StateObject private var treeExpansion = ProjectTreeExpansion()
 
     var body: some View {
@@ -324,20 +328,24 @@ private struct FolmiMain: View {
                                                    preferCommitEditor: request.prefersCommitEditor)
                 }
             }
-        } else { WelcomeView(model: model) }
+        } else if let status = model.projectReadStatus {
+            WaitingIndicator(status).frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            WelcomeView(model: model).dropDestination(for: URL.self) { urls, _ in model.previewImport(urls) }
+        }
     }
 
     private func workspace(width: CGFloat) -> some View {
         let graphite = model.theme == .terrazzo
         let inset = graphite || model.theme.style.darkRail ? model.theme.style.paneGap : 0
-        let expandedByDefault = graphite && width >= 1180
-        let expansion = Binding(get: { projectNamesExpanded ?? expandedByDefault }, set: { projectNamesExpanded = $0 })
+        let expandedByDefault = width >= 1180
+        let expansion = Binding(get: { model.rail.expanded ?? expandedByDefault }, set: { model.rail.expanded = $0 })
         return HStack(spacing: 0) {
             ProjectRail(model: model, expanded: expansion)
                 .padding(.leading, inset)
                 .padding(.vertical, inset)
             PaneHost(model: model, tracker: paneTracker, sizes: paneSizes, treeQuery: $treeQuery, treeExpansion: treeExpansion,
-                     projectRailWidth: Double(ProjectRail.width(expanded: expansion.wrappedValue) + inset))
+                     projectRailWidth: Double((expansion.wrappedValue ? model.rail.contentWidth + 16 : 48) + inset))
         }
     }
 }
@@ -372,17 +380,67 @@ private struct FloatingAssist: View {
 struct ProjectRail: View {
     let model: FolmiModel
     @Binding var expanded: Bool
+    @State private var query = ""
+    @State private var filter = RailFilter.all
+    @State private var groupPath: String?
+    @State private var groupName = ""
+    @State private var dragWidth: CGFloat?
+    @State private var parents = [String: String]()
     @State private var removing: ProjectPreferences?
     @State private var emojiProject: ProjectPreferences?
     @State private var emoji = ""
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
-    var body: some View {
+    private var railBody: some View {
         Group {
             if model.theme == .terrazzo { controls.modifier(FolmiCardShape(focused: false)) }
             else if model.theme.style.darkRail { darkCapsule }
             else { controls.folmiSurface(.rail) }
         }
+        .task(id: model.projects.map(\.id)) {
+            let projects = model.projects
+            let links = await Task.detached(priority: .utility) {
+                let listed = Dictionary(projects.map { (RailEntry.canonical($0.id), $0.id) }, uniquingKeysWith: { a, _ in a })
+                var links = [String: String]()
+                for item in projects {
+                    if let main = WorktreeInfo.mainRoot(of: item.id), let parent = listed[RailEntry.canonical(main)], parent != item.id {
+                        links[item.id] = parent
+                    }
+                }
+                return links
+            }.value
+            guard !Task.isCancelled else { return }
+            parents = links
+            for project in projects {
+                guard !Task.isCancelled else { return }
+                model.projectIcons.load(project)
+                try? await Task.sleep(for: .milliseconds(55))
+            }
+        }
+        .onChange(of: model.rail) { model.scheduleSave() }
+        .overlay(alignment: .trailing) {
+            if expanded {
+                Rectangle().fill(.clear).frame(width: 6).contentShape(Rectangle())
+                    .onHover { if $0 { NSCursor.resizeLeftRight.push() } else { NSCursor.pop() } }
+                    .gesture(DragGesture(coordinateSpace: .global).onChanged { value in
+                        let start = dragWidth ?? model.rail.contentWidth
+                        dragWidth = start
+                        model.rail.width = min(360, max(176, start + value.translation.width))
+                    }.onEnded { _ in dragWidth = nil })
+            }
+        }
+    }
+
+    var body: some View {
+        railBody
+        .alert("项目分组", isPresented: Binding(get: { groupPath != nil }, set: { if !$0 { groupPath = nil } })) {
+            TextField("分组名，留空移出分组", text: $groupName)
+            Button("保存") {
+                if let groupPath { model.updateProject(groupPath) { $0.projectGroup = groupName.trimmingCharacters(in: .whitespacesAndNewlines) } }
+            }.disabled(groupName.trimmingCharacters(in: .whitespacesAndNewlines) == "置顶")
+            Button("取消", role: .cancel) {}
+        }
+        .dropDestination(for: URL.self) { urls, _ in model.previewImport(urls) }
         .confirmationDialog("从项目列表移除「\(removing?.name ?? "")」？", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
                             presenting: removing) { project in
             Button("移除", role: .destructive) { model.removeProject(project.rootPath) }
@@ -417,26 +475,22 @@ struct ProjectRail: View {
     }
 
     private var controls: some View {
-        VStack(spacing: 8) {
+        VStack(alignment: .leading, spacing: 8) {
             Button { withAnimation(reduceMotion ? nil : Motion.layout) { expanded.toggle() } } label: {
                 RailRowLabel(symbol: "sidebar.left", title: "项目", expanded: expanded)
             }
             .buttonStyle(.plain).foregroundStyle(.secondary)
             .accessibilityLabel(expanded ? "收起项目名称" : "展开项目名称").help(expanded ? "收起项目名称" : "展开项目名称")
+            if expanded {
+                HStack(spacing: 4) {
+                    TextField("项目、路径、组织或分支", text: $query).textFieldStyle(.roundedBorder)
+                    Picker("筛选", selection: $filter) {
+                        ForEach(RailFilter.allCases, id: \.self) { Text($0.rawValue) }
+                    }.labelsHidden().fixedSize()
+                }.controlSize(.small)
+            }
             ScrollView {
-                VStack(spacing: 6) {
-                    ForEach(RailEntry.entries(projects: model.projects, current: model.repositoryURL?.path, worktrees: model.worktrees)) { entry in
-                        switch entry {
-                        case .project(let project):
-                            projectRow(project, title: project.name, worktree: false)
-                        case .worktreeProject(let project, let title):
-                            projectRow(project, title: title, worktree: true)
-                        case .worktreeNotice(let count, let agent):
-                            WorktreeNoticeRow(count: count, agent: agent, expanded: expanded) { model.showWorktrees = true }
-                                .disabled(model.busy)
-                        }
-                    }
-                }
+                projectList
                 // Let the selection bar use the rail's left gutter without moving the icon column.
                 .padding(.leading, 6)
             }
@@ -446,6 +500,9 @@ struct ProjectRail: View {
                 RailRowLabel(symbol: "plus", title: "添加项目…", expanded: expanded)
             }.buttonStyle(.plain).foregroundStyle(.secondary).disabled(model.busy)
                 .accessibilityLabel("添加项目").help("添加项目（⌘O）")
+            Button(action: model.chooseScanDirectory) {
+                RailRowLabel(symbol: "folder.badge.plus", title: "扫描目录…", expanded: expanded)
+            }.buttonStyle(.plain).foregroundStyle(.secondary).disabled(model.busy).help("扫描目录，批量导入项目")
             ForEach(model.paneLayout.closedPanes, id: \.self) { pane in
                 Button { model.focusPane(pane) } label: {
                     RailRowLabel(symbol: pane.systemImage, title: "恢复\(pane.title)", expanded: expanded)
@@ -478,15 +535,61 @@ struct ProjectRail: View {
             .help("设置、AI 设置、接入 agent、记住了什么")
         }
         .padding(.vertical, 8).padding(.horizontal, 8)
-        .frame(width: ProjectRail.openContentWidth + 16)
-        .frame(width: Self.width(expanded: expanded), alignment: .leading)
+        .frame(width: model.rail.contentWidth + 16)
+        .frame(width: expanded ? model.rail.contentWidth + 16 : 48, alignment: .leading)
         .frame(maxHeight: .infinity)
         .clipped()
         .contentShape(Rectangle())
     }
 
+    private var projectList: some View {
+        let rows = Dictionary(model.board.rows.map { ($0.path, $0) }, uniquingKeysWith: { first, _ in first })
+        let sections = RailSection.sections(projects: model.projects, rows: rows, parents: parents,
+                                            query: expanded ? query : "", filter: expanded ? filter : .all)
+        let waiting = model.otherWorktrees.filter(\.hasWork)
+        return LazyVStack(alignment: .leading, spacing: 5) {
+            if sections.isEmpty { Text("没有匹配的项目").font(.caption).foregroundStyle(.secondary) }
+            ForEach(sections) { section in
+                let folded = expanded && model.rail.folded.contains(section.id) && query.isEmpty && filter == .all
+                if expanded && (!section.name.isEmpty || sections.count > 1 || folded) {
+                    Button {
+                        if folded { model.rail.folded.remove(section.id) } else { model.rail.folded.insert(section.id) }
+                    } label: {
+                        Label(section.name.isEmpty ? "未分组" : section.name, systemImage: folded ? "chevron.right" : "chevron.down")
+                    }.buttonStyle(.plain).font(.caption).foregroundStyle(.secondary)
+                        .disabled(!query.isEmpty || filter != .all)
+                }
+                if !folded {
+                    ForEach(section.items) { project in
+                        let child = parents[project.id] != nil
+                        let row = rows[project.id]
+                        VStack(alignment: .leading, spacing: 0) {
+                            projectRow(project, title: project.name, worktree: child, branch: row?.branch)
+                            if expanded {
+                                if let row { RailGitStatus(model: model, row: row).padding(.leading, 38) }
+                                else { Text("未检查").font(.caption2).foregroundStyle(.secondary).padding(.leading, 38) }
+                            }
+                            if project.id == model.repositoryURL?.path, !waiting.isEmpty {
+                                let agents = Set(waiting.map(\.agent))
+                                WorktreeNoticeRow(count: waiting.count, agent: agents.count == 1 ? agents.first ?? nil : nil,
+                                                  expanded: expanded) { model.showWorktrees = true }
+                                    .disabled(model.busy)
+                            }
+                        }
+                        .draggable("folmi-project:" + project.id)
+                        .dropDestination(for: String.self) { values, _ in
+                            guard !child, let value = values.first, value.hasPrefix("folmi-project:") else { return false }
+                            let path = String(value.dropFirst("folmi-project:".count))
+                            return parents[path] == nil && model.moveProject(path, to: project.id)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// One project in the rail; a worktree of the project above it is drawn with a branch mark and its branch name.
-    private func projectRow(_ project: ProjectPreferences, title: String, worktree: Bool) -> some View {
+    private func projectRow(_ project: ProjectPreferences, title: String, worktree: Bool, branch: String?) -> some View {
         let selected = model.repositoryURL?.path == project.rootPath
         let attention = model.board.attention(for: project.rootPath, includeWorktrees: !worktree)
         let name = worktree ? "工作树 \(title)" : project.name
@@ -512,6 +615,9 @@ struct ProjectRail: View {
                 VStack(alignment: .leading, spacing: 1) {
                     Text(title).themedFont(.system(size: worktree ? 11.5 : 12, weight: selected ? .semibold : .regular), points: worktree ? 11.5 : 12)
                         .lineLimit(worktree || attention != nil ? 1 : 2).truncationMode(.middle)
+                    if expanded, let branch, !branch.isEmpty {
+                        Text(branch).font(.caption2).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                    }
                     if let attention {
                         Text(attention.text).themedFont(.caption2, points: 10).foregroundStyle(.secondary).lineLimit(1)
                     }
@@ -520,7 +626,7 @@ struct ProjectRail: View {
                 .opacity(expanded ? 1 : 0)
                 if project.isDemo { Image(systemName: "play.fill").font(.system(size: 8)).foregroundStyle(.secondary).opacity(expanded ? 1 : 0) }
             }
-            .modifier(RailRowInsets())
+            .modifier(RailRowInsets(width: model.rail.contentWidth))
             .padding(.vertical, worktree ? 2 : 4)
             .foregroundStyle(ThemeColor(token: selected ? .accent : .foreground))
             .background(alignment: .leading) {
@@ -528,7 +634,7 @@ struct ProjectRail: View {
                     let colors = model.theme.definition.colors(dark: model.theme.style.darkRail || colorScheme == .dark)
                     RoundedRectangle(cornerRadius: model.theme.style.radius(.control))
                         .fill(colors.signal?.color.opacity(0.14) ?? colors.selectedFill.color)
-                        .frame(width: expanded ? ProjectRail.openContentWidth : 32)
+                        .frame(width: expanded ? model.rail.contentWidth : 32)
                         .overlay(alignment: .leading) {
                             Capsule().fill((colors.signal ?? colors.accent).color)
                                 .frame(width: 3, height: 18).offset(x: -5)
@@ -544,6 +650,8 @@ struct ProjectRail: View {
             Button("在 Finder 中显示") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: project.rootPath)]) }
             if !worktree {
                 Divider()
+                Button(project.pinned ? "取消置顶" : "置顶") { model.updateProject(project.id) { $0.pinned.toggle() } }
+                Button("设置分组…") { groupName = project.projectGroup; groupPath = project.id }
                 Button("更换项目图标…") { model.chooseProjectImage(project.rootPath) }
                 Button("使用 Emoji…") { emoji = ""; emojiProject = project }
                 if project.customIcon == nil {
@@ -558,17 +666,16 @@ struct ProjectRail: View {
         }
     }
 
-    /// The rail's rows are always this wide; closing the rail clips them to the icon column.
     static let openContentWidth: CGFloat = 152
-    static func width(expanded: Bool) -> CGFloat { expanded ? openContentWidth + 16 : 48 }
 }
 
 /// Every rail row keeps its icon in one 28-point column, centered in the collapsed rail, so nothing shifts sideways
 /// when names are shown or hidden.
 struct RailRowInsets: ViewModifier {
+    var width = ProjectRail.openContentWidth
     func body(content: Content) -> some View {
         content.padding(.leading, 2).padding(.trailing, 6)
-            .frame(width: ProjectRail.openContentWidth, alignment: .leading)
+            .frame(width: width, alignment: .leading)
             .contentShape(Rectangle())
     }
 }
@@ -722,6 +829,7 @@ private struct WelcomeView: View {
                     Group {
                         Button("打开本地仓库", action: model.openRepository)
                             .buttonStyle(.folmiProminent)
+                        Button("扫描目录…", action: model.chooseScanDirectory)
                         Button("试用演示仓库", action: model.loadDemo)
                             .help("演示仓库独立创建，可用来试验暂存和提交")
                     }
@@ -741,8 +849,8 @@ private struct WelcomeView: View {
         .padding(24)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color.theme(model.theme, \.canvas))
-        .task(id: model.projects.map(\.rootPath)) {
-            let paths = model.projects.map(\.rootPath)
+        .task(id: recentProjects.prefix(WelcomeRecents.limit).map(\.rootPath)) {
+            let paths = recentProjects.prefix(WelcomeRecents.limit).map(\.rootPath)
             branches = await Task.detached { Dictionary(uniqueKeysWithValues: paths.compactMap { path in WelcomeRecents.branch(at: path).map { (path, $0) } }) }.value
         }
     }
@@ -901,9 +1009,9 @@ private struct FolmiStatusBar: View {
 }
 
 extension FolmiModel {
-    var workingCount: Int { snapshot?.files.filter(\.hasWorking).count ?? 0 }
-    var stagedCount: Int { snapshot?.files.filter(\.hasStaged).count ?? 0 }
-    var commitExclusion: CommitExclusion { CommitExclusion.make(snapshot?.files ?? []) }
+    var workingCount: Int { files(in: .working).count }
+    var stagedCount: Int { files(in: .staged).count }
+    var commitExclusion: CommitExclusion { preparedChanges?.exclusion ?? CommitExclusion.make(snapshot?.files ?? []) }
 }
 
 @MainActor func panePlaceholder(symbol: String, title: String, detail: String) -> some View {

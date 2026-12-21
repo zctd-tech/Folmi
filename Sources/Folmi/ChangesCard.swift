@@ -236,7 +236,7 @@ struct ChangesPane: View {
             }.padding(10)
             if let operation = model.snapshot?.operation {
                 OperationNotice(model: model, operation: operation).padding(.horizontal, 10).padding(.bottom, 8)
-            } else if model.snapshot?.files.contains(where: \.isConflict) == true
+            } else if model.hasConflicts
                         || model.repositoryURL.map({ model.conflictedRestores[$0.path] != nil }) == true {
                 RestoreConflictNotice(model: model).padding(.horizontal, 10).padding(.bottom, 8)
             }
@@ -585,7 +585,7 @@ struct ChangesPane: View {
             }
             if files.count == 1 {
                 Button("只看这个文件的提交历史") { model.showFileHistory(files[0].path) }.disabled(!model.hasSnapshot || model.busy)
-                Button("忽略这个文件（加进 .gitignore）") { model.ignorePath(files[0].path, folder: false) }.disabled(model.busy)
+                Button("查看或添加忽略规则…") { model.ignorePath(files[0].path, folder: false) }.disabled(model.busy)
             }
         }
     }
@@ -617,7 +617,11 @@ struct ChangesPane: View {
         }
         let current = Set(model.selectedFileIDs.map { model.area.rawValue + ":" + $0 })
         // When the first changed row appears, List echoes the selection made by the refresh.
-        if model.content == .editor, tags == current { return }
+        if tags == current, model.content == .editor || model.content == .diff {
+            // Replaying the selection would also clear a user's selected lines.
+            if PerfLog.enabled { PerfLog.note("selection.echo", model.content.rawValue) }
+            return
+        }
         let added = tags.subtracting(current)
         let group: ChangeArea = added.first.flatMap { ChangeArea(rawValue: String($0.prefix { $0 != ":" })) } ?? model.area
         let prefix = group.rawValue + ":"
@@ -790,6 +794,8 @@ struct CommitSection: View {
                     }
                     .buttonStyle(.link).disabled(model.busy)
                     .accessibilityIdentifier("preview-commit")
+                    Button("自测") { model.showChecks = true }.buttonStyle(.link)
+                        .disabled(model.busy || model.stagedCount == 0).help("单独测试暂存区")
                 } else {
                     Text("已暂存 \(model.stagedCount) 个文件").themedFont(.callout.weight(.medium), points: 12)
                 }
@@ -839,6 +845,7 @@ struct CommitSection: View {
                 .disabled(model.busy)
 
             CommitSuggestionStatus(model: model)
+            IdentityPreview(model: model, action: .commit)
             CommitCheckView(model: model)
             Toggle("修订最近一次提交", isOn: Binding(
                 get: { model.amendLast },
@@ -886,7 +893,7 @@ struct CommitSection: View {
         if model.busy { return Hint(text: "操作完成后可继续提交。", symbol: "hourglass") }
         let unpushed = model.unpushedCount
         if !model.isComposingCommit && unpushed > 0 { return Hint(text: "推送前会先预览要执行的命令，确认后才运行。") }
-        if model.snapshot?.files.contains(where: \.isConflict) == true { return Hint(text: "仓库仍有冲突，请先解决冲突。", symbol: "exclamationmark.triangle", blocking: true) }
+        if model.hasConflicts { return Hint(text: "仓库仍有冲突，请先解决冲突。", symbol: "exclamationmark.triangle", blocking: true) }
         if model.stagedCount == 0 && !model.amendLast {
             return model.isComposingCommit ? Hint(text: "先暂存要提交的文件、块或行。", symbol: "tray.and.arrow.down", blocking: true) : nil
         }
@@ -943,7 +950,7 @@ struct CommitActionButton: View {
                 if model.theme.style.instrument { CommitSweepLine(trigger: justCommitted?.id).offset(y: 5) }
             }
             .terrazzoParticles(trigger: completionTick)
-            .disabled(phase == .committed || (phase == .push ? model.busy : !model.canCommit))
+            .disabled(phase == .committed || (phase == .push ? model.busy : !model.canCommit || model.commitCheck?.stagedHunksComplete == false))
             .help(phase == .push ? "先预览目标和命令，确认后再推送" : "提交暂存区（⌘↵）")
             if phase == .commit, unpushed > 0 {
                 // Still composing, but earlier commits wait: a small way to push them without leaving the box.

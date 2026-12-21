@@ -164,11 +164,9 @@ extension FolmiModel {
     /// Re-reads changed Markdown files a moment after the tree or status changed.
     func scheduleMarkdownIndex() {
         guard let root = repositoryURL else { return }
-        markdownIndexTask?.cancel()
         let paths = browserPaths, previous = markdownIndex?.files.isEmpty == false && markdownIndexRoot == root ? markdownIndex : nil
-        markdownIndexTask = Task { [weak self] in
-            do { try await Task.sleep(for: .milliseconds(400)) } catch { return }
-            let index = await Task.detached(priority: .utility) { MarkdownIndex.build(root: root, paths: paths, previous: previous) }.value
+        backgroundWork.schedule(.index, delay: .milliseconds(400)) { [weak self] in
+            let index = await BackgroundWork.read { MarkdownIndex.build(root: root, paths: paths, previous: previous) }
             guard let self, !Task.isCancelled, self.repositoryURL == root else { return }
             if index.revision != self.markdownIndex?.revision || self.markdownIndexRoot != root {
                 self.markdownIndex = index; self.markdownIndexRoot = root

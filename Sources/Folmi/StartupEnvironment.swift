@@ -16,8 +16,22 @@ enum GitStartupState: Equatable {
 }
 
 extension FolmiModel {
+    var startsInReader: Bool {
+        guard preferences.markdownReading, let path = preferences.selectedProjectPath,
+              let project = savedProject(path), project.lastContent == FolmiContent.editor.rawValue,
+              let tab = project.selectedEditorPath else { return false }
+        return EditorWorkspace.isMarkdownPath(tab)
+    }
+
+    var initialLoadingMessage: String? {
+        guard !hasSnapshot, errorMessage == nil else { return nil }
+        if gitStartupState == .checking { return "正在检查 Git 环境…" }
+        return projectReadStatus
+    }
+
     /// Every app launch checks again; installation and Xcode selection can change between launches.
-    func checkGitEnvironment(probe: @escaping @Sendable () -> GitEnvironment = { GitEnvironment.check() }) async {
+    func checkGitEnvironment(launchProbe: Task<GitEnvironment, Never>? = nil,
+                             probe: @escaping @Sendable () -> GitEnvironment = { GitEnvironment.check() }) async {
         guard !gitCheckRunning else { return }
         gitCheckRunning = true
         gitStartupState = .checking
@@ -30,7 +44,7 @@ extension FolmiModel {
             snapshotRead = nil
         }
         PerfLog.mark("launch.gitCheckStart")
-        let result = await Task.detached(priority: .userInitiated, operation: probe).value
+        let result = await (launchProbe ?? Task.detached(priority: .userInitiated, operation: probe)).value
         PerfLog.mark("launch.gitCheckReady")
         gitStartupState = .checked(result)
         gitCheckRunning = false
@@ -46,8 +60,6 @@ extension FolmiModel {
         if CommandLine.arguments.contains("--demo"), projects.isEmpty, snapshot == nil, !busy {
             loadDemo()
         } else {
-            // Restoring the project lets SwiftUI create its reader on demand. Warming
-            // WebKit here would occupy the main actor before the restored snapshot can land.
             restoreStartup(snapshotRead: snapshotRead)
         }
     }

@@ -68,7 +68,7 @@ final class FolmiFlowTests: XCTestCase {
         let targets = Array(model.filesInArea.filter { $0.id != previous.file.id }.prefix(2))
         XCTAssertEqual(targets.count, 2)
         guard let first = targets.first, let last = targets.last else { return }
-        model.prefetchTaskValue?.cancel()
+        model.backgroundWork.cancel(.neighbours)
         model.diffCache.removeAll()
 
         model.selectFile(first)

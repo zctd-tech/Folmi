@@ -10,7 +10,6 @@ enum RefPrompt: Identifiable, Equatable {
     case deleteBranch(String, ownCommits: Bool)
     case createTag(commit: String)
     case deleteTag(String)
-    case ignoreTracked(path: String, fingerprint: String, blocker: String?)
 
     var id: String {
         switch self {
@@ -20,7 +19,6 @@ enum RefPrompt: Identifiable, Equatable {
         case .deleteBranch(let name, _): return "delete:" + name
         case .createTag(let commit): return "tag:" + commit
         case .deleteTag(let name): return "untag:" + name
-        case .ignoreTracked(let path, _, _): return "ignore:" + path
         }
     }
 }
@@ -175,24 +173,27 @@ extension FolmiModel {
         }
     }
 
-    /// Adds the path to the root .gitignore; ⌥⌘Z takes the line out again.
     func ignorePath(_ path: String, folder: Bool) {
         guard !busy, let repository, let state = snapshot else { return }
-        guard renameBlocker(".gitignore") == nil else {
-            errorMessage = "请先保存编辑器里的 .gitignore。"
-            return
-        }
         Task {
             do {
                 let tracked = try await repository.isTracked(path)
                 let blocker = tracked && !folder ? try await repository.stopTrackingBlocker(path) : nil
+                let source = try await repository.ignoreSource(path)
+                let exclude = try? await repository.localExclude()
                 guard !busy, self.repository === repository else { return }
-                if tracked, !folder {
-                    refPrompt = .ignoreTracked(path: path, fingerprint: state.fingerprint, blocker: blocker)
-                } else {
-                    addIgnoreRule(path, folder: folder, tracked: tracked, fingerprint: state.fingerprint)
-                }
+                ignorePreview = IgnorePreview(path: path, folder: folder, fingerprint: state.fingerprint, tracked: tracked,
+                                              source: source, exclude: exclude, blocker: blocker)
             } catch { report(error, title: "检查忽略规则失败") }
+        }
+    }
+
+    func addLocalRule(_ preview: IgnorePreview) {
+        guard let repository, let exclude = preview.exclude else { return }
+        ignorePreview = nil
+        mutateUndoable("仅本机忽略 \(preview.path)") {
+            let step = try await repository.addLocalIgnore(preview.pattern, expected: exclude, expectedFingerprint: preview.fingerprint)
+            return (step, "已写入本机 info/exclude。已跟踪的文件不受影响。")
         }
     }
 
@@ -347,18 +348,8 @@ struct RefPrompts: ViewModifier {
             } message: {
                 if case .createTag(let commit) = model.refPrompt { Text("打在提交 \(commit.prefix(7)) 上。填了说明就是附注标签。") }
             }
-            .alert("添加忽略规则", isPresented: binding { if case .ignoreTracked = $0 { return true }; return false }) {
-                if case .ignoreTracked(let path, let fingerprint, let blocker) = model.refPrompt {
-                    Button("停止跟踪（保留本机文件）") { model.stopTracking(path, fingerprint: fingerprint) }
-                        .disabled(blocker != nil)
-                    Button("只添加忽略规则") { model.addIgnoreRule(path, tracked: true, fingerprint: fingerprint) }
-                }
-                Button("取消", role: .cancel) { model.refPrompt = nil }
-            } message: {
-                if case .ignoreTracked(let path, _, let blocker) = model.refPrompt {
-                    Text("Git 已在跟踪「\(path)」。停止跟踪会在暂存区记录删除，本机文件保留。⌥⌘Z 可撤销。"
-                         + (blocker.map { "\n\n" + $0 } ?? ""))
-                }
+            .sheet(item: $model.ignorePreview) { preview in
+                IgnoreRuleSheet(model: model, preview: preview).folmiSheetStyle()
             }
             .confirmationDialog(deleteTitle, isPresented: binding {
                 if case .deleteBranch = $0 { return true }; if case .deleteTag = $0 { return true }; return false

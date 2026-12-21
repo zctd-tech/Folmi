@@ -15,6 +15,8 @@ struct EditorDocument: Identifiable, Equatable {
     /// Set for a read-only preview tab (pictures, Word, PDF…); its text stays empty and its fingerprint is the file's
     /// size and modification time.
     var preview: FilePreviewKind? = nil
+    /// A restored, hidden tab has only a file stamp. Treat it as read-only until the real read.
+    var deferred = false
     var isDirty: Bool { text != originalText }
 }
 
@@ -66,6 +68,8 @@ final class EditorWorkspace: ObservableObject {
     /// The 编辑 page's columns (向左拆分 / 向右拆分). Each holds some of `documents` as tabs; one file can be in two.
     @Published var columns = PaneColumns() {
         didSet {
+            // Selection can change via keyboard, splitting, or closing the tab next to this one.
+            if hasDeferredTabs { loadVisibleTabs() }
             // Moving a preview or splitting it into a second column makes it a regular tab.
             for (id, path) in previewTabs where !columns.columns.contains(where: { $0.id == id && $0.tabs.contains(path) })
                 || columns.columns.contains(where: { $0.id != id && $0.tabs.contains(path) }) {
@@ -339,6 +343,7 @@ final class EditorWorkspace: ObservableObject {
             else if !temporary { pinTab(normalizedPath) }
         }
         if let index = existing {
+            if documents[index].deferred { try loadTab(at: index, asText: asText) }
             guard asText, documents[index].preview != nil else { show(); return }
             let text = try readText(normalizedPath)
             documents[index] = EditorDocument(id: normalizedPath, path: normalizedPath, text: text.text, originalText: text.text,
@@ -418,7 +423,7 @@ final class EditorWorkspace: ObservableObject {
     }
 
     private var cleanTabs: [CleanTab] {
-        documents.filter { !$0.isDirty }.map {
+        documents.filter { !$0.isDirty && !$0.deferred }.map {
             CleanTab(id: $0.id, fingerprint: $0.fingerprint, stamp: diskStamps[$0.id], isPreview: $0.preview != nil)
         }
     }
@@ -515,6 +520,7 @@ final class EditorWorkspace: ObservableObject {
     func sessionState() -> [EditorTabState] {
         documents.filter { !previewTabs.values.contains($0.id) }.prefix(100).map { document in
             var state = tabStates[document.id] ?? EditorTabState(path: document.path)
+            if document.deferred { return state }
             let range = EditorTextPosition.clamp(NSRange(location: state.selectionLocation, length: state.selectionLength), in: document.text)
             state.selectionLocation = range.location; state.selectionLength = range.length
             state.scrollOffset = state.scrollOffset.isFinite ? max(0, state.scrollOffset) : 0
@@ -532,22 +538,66 @@ final class EditorWorkspace: ObservableObject {
         if let column = previewTabs.first(where: { $0.value == id })?.key { previewTabs[column] = nil }
     }
 
+    private var hasDeferredTabs = false
+
+    private func loadTab(at index: Int, asText: Bool = false) throws {
+        let path = documents[index].path
+        do {
+            let disk = try readText(path)
+            formats[path] = disk.format
+            documents[index] = EditorDocument(id: path, path: path, text: disk.text, originalText: disk.text,
+                                              fingerprint: disk.fingerprint)
+            if let state = tabStates[path] {
+                updateEditorState(id: path, selection: NSRange(location: state.selectionLocation, length: state.selectionLength),
+                                  scrollOffset: state.scrollOffset)
+            }
+        } catch FileEditorError.unsupportedText where !asText {
+            documents[index].deferred = false
+        } catch FileEditorError.tooLarge where !asText {
+            documents[index].preview = .document
+            documents[index].deferred = false
+            showNotice("文件超过 2 MiB，只能预览")
+        }
+    }
+
+    private func loadVisibleTabs() {
+        var next = columns
+        while let index = documents.firstIndex(where: { doc in
+            doc.deferred && next.columns.contains { $0.selected == doc.id }
+        }) {
+            do { try loadTab(at: index) }
+            catch {
+                let id = documents[index].id
+                errorMessage = "无法恢复 \(id)：\(error.localizedDescription)"
+                removeDocument(at: index)
+                next.remove(id)
+            }
+        }
+        hasDeferredTabs = documents.contains(where: \.deferred)
+        if next != columns { columns = next }
+    }
+
     func restoreSession(tabs: [EditorTabState], selectedPath: String?, columns saved: PaneColumns? = nil) {
         var failures = [String]()
-        for state in tabs.prefix(100) {
+        var seen = Set(documents.map(\.id))
+        for var state in tabs.prefix(100) where seen.insert(state.path).inserted {
             do {
-                try open(path: state.path)
-                guard let document = documents.first(where: { $0.id == state.path }) else { continue }
-                let selection = EditorTextPosition.clamp(NSRange(location: max(0, state.selectionLocation), length: max(0, state.selectionLength)), in: document.text)
-                tabStates[state.path] = EditorTabState(path: state.path, selectionLocation: selection.location,
-                    selectionLength: selection.length, scrollOffset: state.scrollOffset.isFinite ? max(0, state.scrollOffset) : 0)
+                guard singleFilePath == nil || singleFilePath == state.path else { throw FileEditorError.unsafePath }
+                // Validate paths and symlinks now. A second no-follow open on activation reads the latest bytes.
+                let kind = FilePreviewKind(path: state.path)
+                try openPreview(state.path, kind: kind ?? .file)
+                documents[documents.count - 1].deferred = kind == nil
+                state.selectionLocation = max(0, state.selectionLocation)
+                state.selectionLength = max(0, state.selectionLength)
+                state.scrollOffset = state.scrollOffset.isFinite ? max(0, state.scrollOffset) : 0
+                tabStates[state.path] = state
             } catch { failures.append("\(state.path)：\(error.localizedDescription)") }
         }
-        if let saved {
-            columns = saved
-            columns.keep(documents.map(\.id))
-        } else if let selectedPath, documents.contains(where: { $0.id == selectedPath }) { selectedDocumentID = selectedPath }
-        else { selectedDocumentID = documents.first?.id }
+        let paths = documents.map(\.id)
+        var restored = saved ?? PaneColumns(tabs: paths, selected: selectedPath)
+        restored.keep(paths)
+        hasDeferredTabs = true
+        columns = restored
         if !failures.isEmpty { errorMessage = "部分编辑标签无法恢复，其余标签已保留。\n" + failures.joined(separator: "\n") }
     }
 
@@ -1053,6 +1103,14 @@ final class EditorWorkspace: ObservableObject {
     }
 
     /// File bytes as the editor holds them (BOM dropped, line endings normalized), the same text the reader renders.
+    nonisolated static func prefetchText(root: URL, path: String) -> String? {
+        try? withFile(root: root, path: path) { fd, _ in
+            let metadata = try regularFileStat(fd: fd)
+            guard metadata.st_size <= 512 * 1024 else { return nil }
+            return readerText(try read(fd: fd, metadata: metadata).bytes)
+        }
+    }
+
     nonisolated static func readerText(_ data: Data) -> String? { try? decode(data).0 }
     nonisolated static func isMarkdownPath(_ path: String) -> Bool { ["md", "markdown", "mdown"].contains((path as NSString).pathExtension.lowercased()) }
     nonisolated private static func decode(_ data: Data) throws -> (String, Format) {

@@ -131,6 +131,52 @@ final class UndoStepTests: XCTestCase {
         XCTAssertTrue(redone.files.isEmpty)
     }
 
+    func testLinkedCheckoutSharesLocalExcludeButDoesNotFollowAnExcludeSymlink() async throws {
+        let f = try UndoFixture()
+        try f.initial()
+        let linked = f.directory.deletingLastPathComponent().appendingPathComponent("linked")
+        try f.git(["worktree", "add", "--detach", linked.path, "HEAD"])
+        let checkout = GitRepository(url: linked, environment: f.environment)
+        let state = try await checkout.load()
+        let file = try await checkout.localExclude()
+        let undo = try await checkout.addLocalIgnore("/mine.txt", expected: file, expectedFingerprint: state.fingerprint)
+        let source = try await f.repo.ignoreSource("mine.txt")
+        XCTAssertTrue(source?.contains("/mine.txt") == true)
+        _ = try await checkout.undo(undo)
+        let restored = try await f.repo.localExclude()
+        XCTAssertEqual(restored, file)
+        let path = f.directory.appendingPathComponent(".git/info/exclude")
+        let external = f.home.appendingPathComponent("other")
+        try Data("outside".utf8).write(to: external)
+        try FileManager.default.createSymbolicLink(at: path, withDestinationURL: external)
+        do {
+            _ = try await checkout.addLocalIgnore("/mine.txt", expected: file, expectedFingerprint: state.fingerprint)
+            XCTFail("不应写入符号链接")
+        } catch FolmiError.unsupported {}
+        XCTAssertEqual(try Data(contentsOf: external), Data("outside".utf8))
+    }
+
+    func testLocalExcludeSourceUndoAndExternalChange() async throws {
+        let f = try UndoFixture()
+        try f.initial()
+        try f.write("cache[1].txt", "keep")
+        let before = try await f.repo.load()
+        let original = try await f.repo.localExclude()
+        let pattern = GitRepository.ignorePattern(for: "cache[1].txt", folder: false)
+        let step = try await f.repo.addLocalIgnore(pattern, expected: original, expectedFingerprint: before.fingerprint)
+        let source = try await f.repo.ignoreSource("cache[1].txt")
+        XCTAssertTrue(source?.contains("info/exclude") == true)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: f.directory.appendingPathComponent(".gitignore").path))
+        let redo = try await f.repo.undo(step)
+        let restored = try await f.repo.localExclude()
+        XCTAssertEqual(original, restored)
+        let undo = try await f.repo.undo(redo)
+        try f.write(".git/info/exclude", "/external\n")
+        do { _ = try await f.repo.undo(undo); XCTFail("不能覆盖外部改动") } catch FolmiError.staleSnapshot {}
+        XCTAssertEqual(try f.read(".git/info/exclude"), "/external\n")
+        XCTAssertEqual(try f.read("cache[1].txt"), "keep")
+    }
+
     func testStopTrackingAddsLiteralIgnoreRuleAndUndoPreservesWorktree() async throws {
         let f = try UndoFixture(), path = "cache[1].txt"
         try f.initial(path, "committed\n")

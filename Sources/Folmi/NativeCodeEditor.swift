@@ -72,6 +72,7 @@ struct NativeCodeEditor: NSViewRepresentable {
         // A Markdown file opening in reading mode never shows this view first: no background layout, no first draw.
         let behindReader = Self.isMarkdownPath(documentID) && workspace.isReading(column: column)
         editor.layoutManager?.backgroundLayoutEnabled = !behindReader
+        editor.layoutManager?.allowsNonContiguousLayout = text.utf8.count >= Self.localLayoutThreshold
         editor.string = text; scroll.documentView = editor
         let ruler = EditorLineRuler(textView: editor, scrollView: scroll)
         let container = EditorContainer(scroll: scroll, ruler: ruler)
@@ -318,6 +319,9 @@ struct NativeCodeEditor: NSViewRepresentable {
         (scroll.superview as? EditorContainer)?.ruler.palette = palette
         configureWrapping(editor: editor, scroll: scroll)
     }
+    // Tiny files benefit from computing their exact scroll extent in one pass.
+    private static let localLayoutThreshold = 64 * 1024
+
     private func configureWrapping(editor: NSTextView, scroll: NSScrollView) {
         let wraps = workspace.presentation.wrapLines
         scroll.hasHorizontalScroller = !wraps
@@ -368,6 +372,7 @@ struct NativeCodeEditor: NSViewRepresentable {
 
         func replaceText(in editor: NSTextView, with text: String, revision: UUID?) {
             editor.textStorage?.delegate = nil
+            editor.layoutManager?.allowsNonContiguousLayout = text.utf8.count >= NativeCodeEditor.localLayoutThreshold
             editor.string = text
             editor.textStorage?.delegate = self
             loadedTextRevision = revision
@@ -487,11 +492,13 @@ struct NativeCodeEditor: NSViewRepresentable {
 
         private func scrollSource(toLine line: Int, editor: NSTextView, in scroll: NSScrollView, x: CGFloat) {
             guard let layout = editor.layoutManager, let container = editor.textContainer else { return }
-            layout.ensureLayout(for: container)
+            let location = lineIndex(for: editor).offset(forLine: line)
+            if layout.allowsNonContiguousLayout {
+                layout.ensureLayout(forCharacterRange: NSRange(location: location, length: 0))
+            } else { layout.ensureLayout(for: container) }
             let height = max(scroll.contentSize.height, layout.usedRect(for: container).maxY + editor.textContainerInset.height * 2)
             let size = NSSize(width: max(editor.frame.width, scroll.contentSize.width), height: height)
             if size != editor.frame.size { editor.setFrameSize(size) }
-            let location = lineIndex(for: editor).offset(forLine: line)
             let glyphs = layout.glyphRange(forCharacterRange: NSRange(location: location, length: 0), actualCharacterRange: nil)
             let y: CGFloat
             if line == 0 || layout.numberOfGlyphs == 0 {
@@ -560,7 +567,14 @@ struct NativeCodeEditor: NSViewRepresentable {
                     return
                 }
                 if let container = editor.textContainer, let layout = editor.layoutManager {
-                    layout.ensureLayout(for: container)
+                    if layout.allowsNonContiguousLayout {
+                        // Let TextKit estimate the rest. A saved scroll offset can be far from the caret.
+                        let y = state.scrollOffset.isFinite ? max(0, state.scrollOffset) : 0
+                        let viewport = NSRect(x: 0, y: y, width: max(1, scroll.contentSize.width),
+                                              height: max(1, scroll.contentSize.height))
+                        layout.ensureLayout(forBoundingRect: viewport, in: container)
+                        if reveal { layout.ensureLayout(forCharacterRange: editor.selectedRange()) }
+                    } else { layout.ensureLayout(for: container) }
                     let height = max(scroll.contentSize.height, layout.usedRect(for: container).maxY + editor.textContainerInset.height * 2)
                     editor.setFrameSize(NSSize(width: max(editor.frame.width, scroll.contentSize.width), height: height))
                 }
@@ -595,7 +609,10 @@ struct NativeCodeEditor: NSViewRepresentable {
                           !self.isMarkdownFile || !self.parent.workspace.isReading(column: self.parent.column),
                           let scroll, let editor = self.editor else { return }
                     if let window = editor.window, window.attachedSheet == nil, window.makeFirstResponder(editor) {
-                        if let container = editor.textContainer { editor.layoutManager?.ensureLayout(for: container) }
+                        if let layout = editor.layoutManager, let container = editor.textContainer {
+                            if layout.allowsNonContiguousLayout { layout.ensureLayout(forCharacterRange: editor.selectedRange()) }
+                            else { layout.ensureLayout(for: container) }
+                        }
                         if reveal { editor.scrollRangeToVisible(editor.selectedRange()) }
                         if self.parent.workspace.presentation.wrapLines {
                             scroll.contentView.scroll(to: NSPoint(x: 0, y: scroll.contentView.bounds.minY))

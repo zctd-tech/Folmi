@@ -270,6 +270,8 @@ struct ProjectServicesPanel: View {
         VStack(alignment: .leading, spacing: 0) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
+                    Button("项目自测…") { state.showPanel = false; model.showChecks = true }
+                        .disabled(model.busy || !model.hasSnapshot)
                     section("在跑的服务", detail: state.running.isEmpty ? nil : "\(state.running.count) 个") {
                         if state.running.isEmpty && state.stopped.isEmpty {
                             hint("这个项目和它的子目录里没有在监听端口的程序。")

@@ -193,6 +193,7 @@ extension FolmiModel {
 
     private func discardRecoveredProjectCaches(_ path: String, removed: Bool = false) {
         // An inactive project's old cwd and undo history cannot be reused at another filesystem location.
+        recentSessions.remove(path: path)
         editors.removeValue(forKey: path)
         reviewCaptures.removeValue(forKey: path)
         commitGroupings = commitGroupings.filter { !$0.key.hasPrefix(path + "\0") }

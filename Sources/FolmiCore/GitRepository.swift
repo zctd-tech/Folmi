@@ -734,15 +734,18 @@ public actor GitRepository {
         return try runner().run(["rev-parse", "HEAD"]).text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    public func stagedReviewPatch(limit: Int = 4_000_000, paths: [String]? = nil) async throws -> String {
-        try await read { git in
+    public func stagedReviewPatch(limit: Int = 4_000_000, paths: [String]? = nil, expectedFingerprint: String? = nil) async throws -> String {
+        if let expectedFingerprint { _ = try require(expectedFingerprint) }
+        let patch = try await read { git in
             try Self.readStagedReviewPatch(git, limit: limit, paths: paths)
         }
+        if let expectedFingerprint { _ = try require(expectedFingerprint) }
+        return patch
     }
 
     private static func readStagedReviewPatch(_ git: GitProcess, limit: Int, paths: [String]? = nil) throws -> String {
         let args = ["-c", "core.quotePath=false", "diff", "--cached", "--no-color", "--no-ext-diff", "--no-textconv", "--unified=2"]
-        let patch = try git.run(args + (paths.map { ["--"] + $0 } ?? [])).text
+        let patch = try git.run(args + (paths.map { ["--"] + $0 } ?? []), stdoutLimit: min(64 * 1_024 * 1_024, max(limit, 16 * 1_024 * 1_024))).text
         guard patch.utf8.count > limit else { return patch }
         return String(decoding: patch.utf8.prefix(limit), as: UTF8.self) + "\n…（diff 已截断）"
     }

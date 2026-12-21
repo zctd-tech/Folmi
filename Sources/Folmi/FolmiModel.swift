@@ -18,6 +18,8 @@ enum FolmiContent: String, CaseIterable { case diff = "差异", editor = "编辑
 @MainActor
 @Observable
 final class FolmiModel {
+    @ObservationIgnored let recentSessions = RecentProjectSessions()
+    @ObservationIgnored private var awaitingFileRevisions = false
     @ObservationIgnored var changeListInput: ChangeListInput?
     @ObservationIgnored private var changeAreas: (staged: [FileChange], working: [FileChange])?
     @ObservationIgnored var changeIndicators: (paths: Set<String>, codes: [String: String])?
@@ -26,7 +28,11 @@ final class FolmiModel {
         didSet {
             changeAreas = nil
             changeIndicators = nil
-            if snapshot?.fingerprint != oldValue?.fingerprint {
+            if snapshot?.fingerprint != oldValue?.fingerprint || snapshot?.root != oldValue?.root {
+                commitCheckTask?.cancel()
+                commitCheckWaiting = false
+                commitCheckOverride = nil
+                commitCheck = nil
                 editorWorkspace?.indexRevision &+= 1
                 // A file read started on the old index must not replace the next local comparison.
                 if historyLocalArea != nil {
@@ -93,8 +99,13 @@ final class FolmiModel {
     var fetchProblem: String?
     var remoteFetchChanges: [RemoteBranchChange] = []
     @ObservationIgnored var fetchTask: Task<Void, Never>?
+    var batchFetchTask: Task<Void, Never>?
+    var batchFetchResults: [String: String] = [:]
     var fetchJobs: [URL: Task<Bool, Never>] = [:]
-    var fetching: Bool { repositoryURL.map { fetchJobs[$0] != nil } ?? false }
+    var fetching: Bool {
+        guard !fetchJobs.isEmpty, let repositoryURL else { return false }
+        return fetchJobs[Self.fetchKey(repositoryURL)] != nil
+    }
     /// A pull stopped on a conflict: HEAD before it started, per project, so finishing it is still one ⌘Z.
     @ObservationIgnored var pullStartHeads: [String: PullStart] = [:]
     var showActivity = false
@@ -120,6 +131,8 @@ final class FolmiModel {
     /// A 放回 that stopped on conflicts, per project: the stash still on the list, for 撤销放回 and for dropping it
     /// once the conflicts are resolved.
     var conflictedRestores: [String: StashEntry] = [:]
+    var rail = ProjectRailSettings()
+    var projectImport: ProjectImport?
     var projects: [ProjectPreferences] = []
     let standaloneFiles = StandaloneFiles()
     var editorWorkspace: EditorWorkspace?
@@ -239,6 +252,7 @@ final class FolmiModel {
     /// worktree sheet and the branch menu.
     var worktrees: [WorktreeStatus] = []
     @ObservationIgnored var worktreesRead: Date?
+    var showChecks = false
     var showWorktrees = false
     /// 调用关系: the call graph, its center and the page's own state.
     let callMap = CallMapState()
@@ -336,7 +350,7 @@ final class FolmiModel {
         let path: String
     }
     @ObservationIgnored var diffCache: [DiffCacheKey: FileDiff] = [:]
-    @ObservationIgnored var prefetchTaskValue: Task<Void, Never>?
+    @ObservationIgnored let backgroundWork = BackgroundWork()
 
     // ⌘K, the Markdown index, tasks.
     var showPalette = false
@@ -366,6 +380,7 @@ final class FolmiModel {
     var showDocHistory = false
     /// A note being written on text selected in the Markdown reader.
     var readerCommentDraft: ReaderCommentDraft?
+    var ignorePreview: IgnorePreview?
     /// A branch or tag action waiting for a name or a yes.
     var refPrompt: RefPrompt?
     var branchSwitchPrompt: BranchSwitchPlan?
@@ -412,8 +427,6 @@ final class FolmiModel {
     var markdownIndex: MarkdownIndex? { didSet { taskCountsCache = nil } }
     @ObservationIgnored var taskCountsCache: [String: TaskCount]?
     @ObservationIgnored var markdownIndexRoot: URL?
-    @ObservationIgnored var markdownIndexTask: Task<Void, Never>?
-    @ObservationIgnored var readerPrefetchTask: Task<Void, Never>?
     @ObservationIgnored var terminalHoverTask: Task<Void, Never>?
 
     let store: WorkspaceStore
@@ -494,6 +507,7 @@ final class FolmiModel {
             foldWhitespace = preferences.foldWhitespace
             companionMotion = preferences.companionMotion
             ideaHotKey = preferences.ideaHotKey
+            rail = preferences.rail
             projects = preferences.projects
             reviewComments = projects.flatMap(\.reviewComments)
             paneLayout = preferences.paneLayout
@@ -517,6 +531,15 @@ final class FolmiModel {
     var repositoryTitle: String {
         projects.first { $0.rootPath == repositoryURL?.path }?.name ?? repositoryURL?.lastPathComponent ?? "Folmi"
     }
+    var preparedChanges: ChangeListInput? {
+        guard let snapshot, let input = changeListInput, snapshot.root == input.root,
+              snapshot.fingerprint == input.fingerprint else { return nil }
+        return input
+    }
+    var hasConflicts: Bool {
+        if let preparedChanges { return preparedChanges.conflicts > 0 }
+        return snapshot?.files.contains(where: \.isConflict) == true
+    }
     var filesInArea: [FileChange] { files(in: area) }
     func files(in group: ChangeArea) -> [FileChange] {
         guard let snapshot else { return [] }
@@ -539,13 +562,13 @@ final class FolmiModel {
     var currentActivity: [ActivityEntry] { activity.filter { $0.projectPath == repositoryURL?.path } }
     var canCommit: Bool {
         !busy && !commitCheckWaiting && !draftMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && snapshot != nil &&
-        !(snapshot?.files.contains(where: \.isConflict) ?? true) &&
-        ((snapshot?.files.contains(where: \.hasStaged) ?? false) || (amendLast && snapshot?.head != nil))
+        !hasConflicts &&
+        (stagedCount > 0 || (amendLast && snapshot?.head != nil))
     }
     /// Something is being prepared for a commit (staged files, a message, or an amend), so the commit box offers
     /// committing rather than pushing.
     var isComposingCommit: Bool {
-        amendLast || (snapshot?.files.contains(where: \.hasStaged) ?? false) || !draftMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        amendLast || stagedCount > 0 || !draftMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
     var canDeliver: Bool { !busy && deliveryPlan?.formSignature == formSignature && deliveryPlan?.root == repositoryURL }
     /// Where the planned delivery goes, read before the command itself: one label and value per row.
@@ -624,8 +647,11 @@ final class FolmiModel {
         guard !busy, !gitStartupState.blocksGit else { return }
         let panel = NSOpenPanel()
         panel.title = "添加项目"; panel.prompt = "添加"
-        panel.canChooseDirectories = true; panel.canChooseFiles = false; panel.allowsMultipleSelection = false
-        if panel.runModal() == .OK, let url = panel.url { open(url) }
+        panel.canChooseDirectories = true; panel.canChooseFiles = false; panel.allowsMultipleSelection = true
+        if panel.runModal() == .OK {
+            if panel.urls.count == 1, let url = panel.url { open(url) }
+            else { previewImport(panel.urls) }
+        }
     }
     func loadDemo() {
         guard !busy, !gitStartupState.blocksGit else { return }
@@ -650,16 +676,22 @@ final class FolmiModel {
         PerfLog.mark("launch.openCalled")
         busy = true
         projectReadStatus = "正在打开项目…"
-        prefetchTaskValue?.cancel()
+        backgroundWork.cancelAll()
         let path = url.standardizedFileURL.path
         // Startup already began decoding beside the Git check. Ordinary switches start here.
-        let read = snapshotRead.flatMap { $0.root == path ? $0 : nil }
-            ?? SnapshotCache.Read(root: path, appDirectory: store.url.deletingLastPathComponent())
+        let session = recentSessions.take(path: path, environment: environment)
+        let read = session == nil ? (snapshotRead.flatMap { $0.root == path ? $0 : nil }
+            ?? SnapshotCache.Read(root: path, appDirectory: store.url.deletingLastPathComponent())) : nil
         Task {
             PerfLog.mark("launch.taskStarted")
             let saveStart = ContinuousClock.now
-            do { try await savePreferencesForProjectSwitch() }
-            catch {
+            do {
+                // On a cold restore there is no outgoing project to persist. Keep the write
+                // before every ordinary switch and the save after installing the project.
+                if snapshotRead == nil || repository != nil || saveTask != nil {
+                    try await savePreferencesForProjectSwitch()
+                }
+            } catch {
                 report(error, title: "保存配置失败")
                 projectReadStatus = nil
                 busy = false
@@ -667,12 +699,14 @@ final class FolmiModel {
             }
             PerfLog.interval("project.saveBeforeOpen", since: saveStart)
             let readStart = ContinuousClock.now
-            let cached = await read.task.value
+            let cached: RepositorySnapshot?
+            if let session { cached = session.snapshot }
+            else { cached = await read?.task.value }
             PerfLog.interval("project.cacheWait", since: readStart)
             PerfLog.mark(cached == nil ? "launch.cacheMiss" : "launch.cacheHit")
             var installed = false
             do {
-                try await installRepository(url, environment: environment, demo: demo, cached: cached, afterOpen: afterOpen)
+                try await installRepository(url, environment: environment, demo: demo, cached: cached, session: session, afterOpen: afterOpen)
                 installed = true
                 try await savePreferencesForProjectSwitch()
                 finishPendingRemoval()
@@ -683,6 +717,7 @@ final class FolmiModel {
             openPendingTaskLine()
             // The saved status is replaced right away; a project that can no longer be read says so.
             if installed {
+                PerfLog.mark("launch.projectInteractive")
                 if let boardDestination { revealBoardDestination(boardDestination) }
                 if cached != nil { refreshInBackground(reportingErrors: true) }
                 else { Task(priority: .utility) { await loadWorktrees() } }
@@ -695,7 +730,7 @@ final class FolmiModel {
         open(URL(fileURLWithPath: path), environment: project.environment, demo: project.isDemo, snapshotRead: snapshotRead, afterOpen: afterOpen)
     }
     private func installRepository(_ url: URL, environment: [String: String], demo: Bool, cached: RepositorySnapshot? = nil,
-                                   afterOpen: (() -> Void)? = nil) async throws {
+                                   session: ProjectSession? = nil, afterOpen: (() -> Void)? = nil) async throws {
         // Set at creation: an `await` on the new actor here would hand the main thread to queued work (WebKit's
         // warm-up) before the first diff, ~150 ms at launch.
         let key = SnapshotCache.key(url.path)
@@ -704,11 +739,27 @@ final class FolmiModel {
         let loadStart = ContinuousClock.now
         let state: RepositorySnapshot
         if let cached { state = cached } else { state = try await candidate.load() }
-        PerfLog.interval("project.status", since: loadStart, detail: cached == nil ? "live" : "cached")
+        PerfLog.interval("project.status", since: loadStart, detail: session != nil ? "session" : cached == nil ? "live" : "cached")
         let prepareStart = ContinuousClock.now
-        changeListInput = state.files.count > ChangeListRow.automaticGroupingThreshold
-            ? await ChangeListInput.prepare(state) : nil
+        let prepared: ChangeListInput?
+        if let session { prepared = session.input }
+        else if state.files.count > ChangeListRow.automaticGroupingThreshold { prepared = await ChangeListInput.prepare(state) }
+        else { prepared = nil }
         PerfLog.interval("project.prepareList", since: prepareStart, detail: String(state.files.count))
+        // Restore the saved selection and its patch in the same SwiftUI update. Otherwise the
+        // main actor builds the entire workspace with an empty detail, then lays it out again.
+        var initialDiff: FileDiff?
+        if repository == nil, let settings = savedProject(state.root.path),
+           let path = settings.selectedChangePath, let file = state.files.first(where: { $0.path == path }) {
+            let area = ChangeArea(rawValue: settings.lastArea) ?? .working
+            if area == .working ? file.hasWorking : file.hasStaged {
+                let start = ContinuousClock.now
+                async let patch = candidate.diff(for: file, area: area, snapshotFingerprint: state.fingerprint)
+                if preferences.selectedProjectPath == state.root.path, startsInReader { ReaderWebViewPool.warmIfUnused() }
+                initialDiff = try? await patch
+                PerfLog.interval("project.restoreDiff", since: start, detail: path)
+            }
+        }
         let installStart = ContinuousClock.now
         PerfLog.note("project.snapshot", String(state.files.count))
         PerfLog.mark("launch.repoLoaded")
@@ -720,7 +771,14 @@ final class FolmiModel {
         fetchStatusWaiter?.resume(returning: false); fetchStatusWaiter = nil
         lastFetch = nil; fetchProblem = nil; remoteFetchChanges = []
         showPull = false; pullPlan = nil; pullLoading = false; pullProblem = nil
+        if let current = snapshot, current.root != state.root {
+            recentSessions.park(ProjectSession(snapshot: current, input: preparedChanges, environment: commandEnvironment,
+                                               needsRevisions: awaitingFileRevisions, indicators: changeIndicators))
+        }
+        changeListInput = prepared
+        awaitingFileRevisions = session?.needsRevisions ?? (cached != nil && state.files.count > SnapshotCache.fullLimit)
         repository = candidate; commandEnvironment = environment; repositoryURL = state.root; snapshot = state; isDemo = demo
+        changeIndicators = session?.indicators
         if !projects.contains(where: { $0.rootPath == state.root.path }) {
             let name = demo ? "演示项目 \(projects.filter(\.isDemo).count + 1)" : state.root.lastPathComponent
             var project = ProjectPreferences(rootPath: state.root.path, name: name, isDemo: demo, environment: demo ? environment : [:])
@@ -730,10 +788,11 @@ final class FolmiModel {
             }
             projects.append(project)
         }
+        if let initialDiff { storeDiff(initialDiff, fingerprint: state.fingerprint) }
         let settings = savedProject(state.root.path)!
         largeRepositoryOffer = false; slowStatusCount = 0
         area = ChangeArea(rawValue: settings.lastArea) ?? .working
-        prefetchTaskValue?.cancel()
+        backgroundWork.cancelAll()
         diffRequest = UUID(); diffLoading = false
         selectedFileID = nil; selectedFileIDs = []; fileDiff = nil; fileDiffs = []; selectedLines = [:]; fileSearch = ""
         reviewCommentReveal = nil
@@ -764,7 +823,10 @@ final class FolmiModel {
                     if editor === self.editorWorkspace { self.syncEditorChrome() }
                     self.scheduleSave()
                 }
-            editor.onSessionChange = { [weak self] in self?.scheduleSave() }
+            editor.onSessionChange = { [weak self, weak editor] in
+                if self?.editorWorkspace === editor { self?.backgroundWork.noteInteraction() }
+                self?.scheduleSave()
+            }
             editor.sendSelectionToTerminal = { [weak self] range in self?.sendEditorSelectionToTerminal(selection: range) }
             editor.sendTextToTerminal = { [weak self] text, reference in self?.sendTextToTerminal(text, reference: reference) }
             editor.assistSelection = { [weak self] mode, text, source in self?.assist(mode, text: text, source: source) }
@@ -822,7 +884,7 @@ final class FolmiModel {
         historyScope = HistoryBranchMode.scope(saved: settings.historyMode, refs: settings.historyRefs)
         historySearch = nil; historyCodeSearch = false; historyComparison = nil
         branchOverview = .empty
-        refPrompt = nil; branchSwitchPrompt = nil; discardPrompt = nil
+        ignorePreview = nil; refPrompt = nil; branchSwitchPrompt = nil; discardPrompt = nil
         stashRequest = UUID(); stashEntries = []; stashPlans = [:]
         showCommitComposer = false
         selectedCommitID = nil; commitDetail = nil; selectedCommitFile = nil; commitFileDiff = nil; compareBaseID = nil; historyLocalArea = nil
@@ -832,6 +894,11 @@ final class FolmiModel {
         let saved = FolmiContent(rawValue: settings.lastContent ?? "")
         let hasEditor = editorWorkspace?.documents.isEmpty == false
         content = saved.map { $0 == .editor && !hasEditor ? .diff : $0 } ?? (hasEditor ? .editor : .diff)
+        if content == .editor, isMarkdownDocument, editorWorkspace?.markdownReading == true,
+           let document = editorWorkspace?.selectedDocument {
+            ReaderRenderCache.prefetch([(path: document.path, text: document.text)])
+        }
+        commitCheckTask?.cancel(); commitCheckWaiting = false
         commitCheck = nil; commitCheckOverride = nil
         if let path = settings.selectedChangePath, let change = state.files.first(where: { $0.path == path }) {
             selectedFileIDs = [change.id]; selectedFileID = change.id
@@ -953,7 +1020,7 @@ final class FolmiModel {
             }
             guard let next = loaded, self.repository === repository, let current = snapshot else { return }
             guard !busy else { retryRead = true; return }
-            guard next.fingerprint != current.fingerprint || next.branch != current.branch || next.head != current.head ||
+            guard awaitingFileRevisions || next.fingerprint != current.fingerprint || next.branch != current.branch || next.head != current.head ||
                   next.branches != current.branches || next.remotes != current.remotes || next.remoteBranches != current.remoteBranches ||
                   next.stashCount != current.stashCount || next.unpushed != current.unpushed else { accepted = true; return }
             let trace = PerfLog.matchesUIRefresh(next) ? PerfLog.uiTrace(for: "allChanges.refreshFrame") : nil
@@ -970,6 +1037,7 @@ final class FolmiModel {
             guard self.repository === repository else { return }
             guard !busy, snapshot?.fingerprint == current.fingerprint else { retryRead = true; return }
             if next.head != current.head || next.fingerprint != current.fingerprint { deliveryPlan = nil }
+            awaitingFileRevisions = false
             noteExternalChanges(from: current, to: next)
             let applied = ContinuousClock.now
             PerfLog.resetBodies()
@@ -1002,24 +1070,29 @@ final class FolmiModel {
     /// Changed and open Markdown files are what gets read next once the agent stops; they are rendered quietly in the
     /// background so opening one is as quick as coming back to it.
     func scheduleReaderPrefetch() {
-        guard let root = repositoryURL, let files = snapshot?.files else { return }
-        let changed = files.filter { $0.worktreeCode != "D" && $0.indexCode != "D" && EditorWorkspace.isMarkdownPath($0.path) }.map(\.path)
-        let open = (editorWorkspace?.documents ?? []).filter { EditorWorkspace.isMarkdownPath($0.id) }.map { (path: $0.id, text: $0.text) }
-        let openIDs = Set(open.map(\.path))
-        let paths = Array(changed.filter { !openIDs.contains($0) }.prefix(ReaderRenderCache.maximumPrefetch))
-        readerPrefetchTask?.cancel()
-        readerPrefetchTask = Task { [weak self] in
-            do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
-            let read = await Task.detached(priority: .utility) { () -> [(path: String, text: String)] in
-                paths.compactMap { path in
-                    let url = root.appendingPathComponent(path)
-                    guard let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize, size <= 512 * 1024,
-                          let data = try? Data(contentsOf: url), let text = EditorWorkspace.readerText(data) else { return nil }
-                    return (path, text)
+        guard let root = repositoryURL else { return }
+        backgroundWork.schedule(.reader, delay: .milliseconds(300)) { [weak self] in
+            guard let self, self.repositoryURL == root, let state = self.snapshot else { return }
+            let open = (self.editorWorkspace?.documents ?? []).filter {
+                $0.preview == nil && EditorWorkspace.isMarkdownPath($0.id)
+            }.prefix(ReaderRenderCache.maximumPrefetch).map { (path: $0.id, text: $0.text) }
+            let ids = Set(open.map(\.path))
+            let limit = ReaderRenderCache.maximumPrefetch - open.count
+            let disk = await BackgroundWork.read { () -> [(path: String, text: String)] in
+                var result = [(String, String)]()
+                for file in state.files {
+                    if Task.isCancelled || result.count >= limit { break }
+                    guard file.worktreeCode != "D", file.indexCode != "D", !ids.contains(file.path),
+                          EditorWorkspace.isMarkdownPath(file.path),
+                          let text = EditorWorkspace.prefetchText(root: root, path: file.path) else { continue }
+                    result.append((file.path, text))
                 }
-            }.value
-            guard let self, !Task.isCancelled, self.repositoryURL == root else { return }
-            ReaderRenderCache.prefetch(open + read)
+                return result
+            }
+            for item in open + disk {
+                guard !Task.isCancelled, self.repositoryURL == root, self.snapshot?.fingerprint == state.fingerprint else { return }
+                _ = await ReaderRenderCache.render(path: item.path, text: item.text, priority: .utility)
+            }
         }
     }
     func refresh() {
@@ -1041,7 +1114,10 @@ final class FolmiModel {
         async let reloadedEditor: Void = Self.refreshEditorFromDisk(editorWorkspace)
         let next = try await repository.load()
         await reloadedEditor
-        changeListInput = await ChangeListInput.prepare(next)
+        let prepared = await ChangeListInput.prepare(next)
+        guard self.repository === repository else { return }
+        awaitingFileRevisions = false
+        changeListInput = prepared
         snapshot = next
         scheduleCommitSuggestion()
         scheduleCommitCheck()
@@ -1256,6 +1332,10 @@ final class FolmiModel {
         if state.files.contains(where: \.hasStaged), commitCheck?.fingerprint != state.fingerprint {
             commitAfterCheck(state); return
         }
+        if commitCheck?.stagedHunksComplete == false {
+            errorMessage = "检查未完成，没有提交。请先点「继续检查」读完暂存的内容。"
+            return
+        }
         let unreviewed = unreviewedStaged
         if let check = commitCheck, check.fingerprint == state.fingerprint, check.blocking || !unreviewed.isEmpty, commitCheckOverride != state.fingerprint {
             commitCheckOverride = state.fingerprint
@@ -1290,7 +1370,7 @@ final class FolmiModel {
     /// The user read the pre-commit findings and says they are fine: the next commit of this exact staged state goes
     /// through. Staging anything else runs the check again.
     func confirmCommitCheck() {
-        guard let fingerprint = snapshot?.fingerprint, commitCheck?.fingerprint == fingerprint else { return }
+        guard let fingerprint = snapshot?.fingerprint, commitCheck?.fingerprint == fingerprint, commitCheck?.stagedHunksComplete == true else { return }
         commitCheckOverride = fingerprint
     }
     func setAmend(_ value: Bool) {

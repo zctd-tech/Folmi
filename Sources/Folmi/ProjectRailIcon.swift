@@ -25,7 +25,7 @@ struct ProjectRailIcon: View {
                         .accessibilityHidden(true)
                 }
             }
-            .task { model.projectIcons.load(project) }
+            .task { if !allowsDrop { model.projectIcons.load(project) } }
     }
 
     @ViewBuilder private var content: some View {

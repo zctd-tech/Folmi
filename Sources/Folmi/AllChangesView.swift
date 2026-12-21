@@ -658,6 +658,7 @@ struct AllChangesView: View {
         let staged = diffs.filter { $0.area == .staged }.count, working = diffs.count - staged
         return VStack(alignment: .leading, spacing: 4) {
             if !model.turnChoices.isEmpty || turn != nil { turnBar }
+            TaskScopeNotice(model: model, turn: turn)
             HStack(spacing: 10) {
                 Text("已暂存 \(staged) · 未暂存 \(working)").themedFont(.caption.weight(.medium), points: 10)
                 if model.allChangesLoading { WaitingIndicator().controlSize(.mini); Text("读取中…").themedFont(.caption, points: 10).foregroundStyle(.secondary) }

@@ -318,6 +318,20 @@ final class ChangeListTests: XCTestCase {
     }
 
     @MainActor
+    func testListEchoPreservesSelectedDiffLines() async throws {
+        let fixture = try await makeLargeRepository()
+        defer { try? FileManager.default.removeItem(at: fixture.directory) }
+        let rendered = RenderedChanges(fixture: fixture, snapshot: fixture.base)
+        defer { rendered.close() }
+        let path = "Notes.txt"
+        let model = rendered.model
+        model.selectFiles([path], in: .working, restoringLines: [path: [1]])
+        try await Task.sleep(for: .milliseconds(400))
+        XCTAssertEqual(model.selectedFileIDs, [path])
+        XCTAssertEqual(model.selectedLines[path], [1])
+    }
+
+    @MainActor
     func testRevealingRestoredSelectionKeepsTheCurrentContent() async throws {
         let fixture = try await makeLargeRepository()
         defer { try? FileManager.default.removeItem(at: fixture.directory) }

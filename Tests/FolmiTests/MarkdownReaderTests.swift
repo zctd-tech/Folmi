@@ -87,6 +87,38 @@ final class MarkdownReaderTests: XCTestCase {
         }
     }
 
+    func testReaderCreatesSourceOnDemandAndKeepsItAcrossToggles() async throws {
+        let text = "# Heading\n\nbody\n"
+        try write("restore.md", text)
+        let workspace = EditorWorkspace(root: root)
+        try workspace.open(path: "restore.md")
+        let selection = NSRange(location: 3, length: 2)
+        workspace.updateEditorState(id: "restore.md", selection: selection, scrollOffset: 0)
+        let host = NSHostingView(rootView: FileEditorPane(workspace: workspace, onSave: {}))
+        host.frame = NSRect(x: 0, y: 0, width: 900, height: 600)
+        let window = NSWindow(contentRect: host.frame, styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false; window.contentView = host
+        defer { window.close() }
+        func source(_ view: NSView) -> EditorTextView? {
+            if let text = view as? EditorTextView { return text }
+            return view.subviews.lazy.compactMap(source).first
+        }
+        host.layoutSubtreeIfNeeded()
+        XCTAssertNil(source(host))
+        workspace.markdownReading = false
+        for _ in 0..<40 where source(host) == nil {
+            host.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        let editor = try XCTUnwrap(source(host))
+        XCTAssertEqual(editor.string, text)
+        XCTAssertEqual(editor.selectedRange(), selection)
+        workspace.markdownReading = true
+        host.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertTrue(source(host) === editor)
+    }
+
     func testRestoredReaderDefersLayoutUntilItsViewportExists() async throws {
         let text = "# 第一节\n" + (0..<1000).map {
             ($0 == 500 ? "\n# 第二节\n" : "") + "第 \($0) 行，恢复阅读时无需排版隐藏的源码。\n"

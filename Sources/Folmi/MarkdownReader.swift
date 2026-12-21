@@ -756,21 +756,45 @@ enum MarkdownReaderPage {
     function topBlock(){
       let best=null;for(const el of blocks()){if(el.closest('#pop'))continue;const r=el.getBoundingClientRect();
         if(r.bottom>8){if(!best||r.top<=8)best=el;if(r.top>8)break}}return best}
-    function addCodeTools(root){
-      root.querySelectorAll('.code').forEach(c=>{const t=document.createElement('div');t.className='tools';
-        if(c.dataset.lang){const s=document.createElement('span');s.textContent=c.dataset.lang;t.appendChild(s)}
-        const b=document.createElement('button');b.textContent='复制';b.onclick=(e)=>{e.stopPropagation();post({type:'copy',text:c.querySelector('code').innerText})};
-        t.appendChild(b);c.appendChild(t)})}
+    function addCodeTools(c){
+      if(c.querySelector('.tools'))return;
+      const t=document.createElement('div');t.className='tools';
+      if(c.dataset.lang){const s=document.createElement('span');s.textContent=c.dataset.lang;t.appendChild(s)}
+      const b=document.createElement('button');b.textContent='复制';b.onclick=(e)=>{e.stopPropagation();post({type:'copy',text:c.querySelector('code').innerText})};
+      t.appendChild(b);c.appendChild(t)}
+    // Keep the full text searchable. Only the decorations and typesetting wait for proximity.
+    const nearby=new IntersectionObserver(entries=>{
+      let render=false;
+      for(const {target:el,isIntersecting} of entries){
+        if(!isIntersecting||!el.isConnected||!el.hasAttribute('data-later'))continue;
+        nearby.unobserve(el);el.removeAttribute('data-later');
+        if(el.matches('.code'))addCodeTools(el);else render=true
+      }
+      if(render)typeset()
+    },{rootMargin:'800px 0px'});
+    function prepareExtras(){
+      nearby.disconnect();
+      const nodes=doc.querySelectorAll('.code,.math:not([data-done]),.mermaid:not([data-done])');
+      // Read bounds before changing any node so the browser needs only one layout pass.
+      const far=nodes.length>24?Array.from(nodes,el=>{
+        const r=el.getBoundingClientRect();return r.top>innerHeight+800||r.bottom< -800
+      }):[];
+      nodes.forEach((el,i)=>{
+        if(far[i]){el.dataset.later='1';nearby.observe(el)}
+        else{el.removeAttribute('data-later');if(el.matches('.code'))addCodeTools(el)}
+      });
+      typeset()
+    }
     // Formulas and diagrams: KaTeX / Mermaid are bundled and loaded only once a document has one, so other documents
     // pay nothing. Ready libraries typeset synchronously (no jump on every keystroke); diagrams are cached by source.
     const ASSET='folmi-asset://local/';let katexReady=null,mermaidReady=null,chartSeq=0;const charts=new Map();
     function load(src){return new Promise((ok,no)=>{const e=document.createElement('script');e.src=ASSET+src;e.onload=ok;e.onerror=no;document.head.appendChild(e)})}
     function typeset(){
-      const math=doc.querySelectorAll('.math:not([data-done])');
+      const math=doc.querySelectorAll('.math:not([data-done]):not([data-later])');
       if(math.length){if(window.katex)typesetMath(math);
         else{if(!katexReady){const l=document.createElement('link');l.rel='stylesheet';l.href=ASSET+'katex/katex.min.css';document.head.appendChild(l);
-          katexReady=load('katex/katex.min.js')}katexReady.then(()=>typesetMath(doc.querySelectorAll('.math:not([data-done])')),()=>{})}}
-      const boxes=doc.querySelectorAll('.mermaid:not([data-done])');
+          katexReady=load('katex/katex.min.js')}katexReady.then(()=>typesetMath(doc.querySelectorAll('.math:not([data-done]):not([data-later])')),()=>{})}}
+      const boxes=doc.querySelectorAll('.mermaid:not([data-done]):not([data-later])');
       if(boxes.length){if(!mermaidReady)mermaidReady=load('mermaid/mermaid.min.js');
         boxes.forEach(placeCached);mermaidReady.then(()=>drawCharts(),()=>{})}}
     function typesetMath(list){for(const el of list){try{katex.render(el.dataset.tex,el,{displayMode:el.classList.contains('display'),throwOnError:true,output:'htmlAndMathml'});el.removeAttribute('data-error')}
@@ -786,14 +810,14 @@ enum MarkdownReaderPage {
         mermaid.initialize({startOnLoad:false,securityLevel:'strict',theme:'base',darkMode:t.dark,fontFamily:t.font,
           themeVariables:{darkMode:t.dark,background:'transparent',primaryColor:t.bg,secondaryColor:t.bg,tertiaryColor:t.bg,primaryTextColor:t.fg,
             textColor:t.fg,primaryBorderColor:t.accent,lineColor:t.line,clusterBkg:t.bg,clusterBorder:t.border,noteBkgColor:t.bg,noteTextColor:t.fg,edgeLabelBackground:t.page,labelBackground:t.page,fontFamily:t.font}});
-        for(const el of doc.querySelectorAll('.mermaid:not([data-done])')){if(placeCached(el))continue;
+        for(const el of doc.querySelectorAll('.mermaid:not([data-done]):not([data-later])')){if(placeCached(el))continue;
           const key=chartKey(el,t);let svg;
           try{svg=(await mermaid.render('wbchart'+(++chartSeq),el.querySelector('.src').textContent)).svg;el.removeAttribute('data-error')}
           catch(e){svg='';el.dataset.error='图表有误：'+String(e.message||e).split('\\n')[0];document.querySelectorAll('[id^="dwbchart"]').forEach(n=>n.remove())}
           charts.set(key,svg);if(charts.size>60)charts.delete(charts.keys().next().value);
           if(el.isConnected&&svg){const box=document.createElement('div');box.className='chart';box.innerHTML=svg;el.appendChild(box);el.dataset.done='1'}}}
       finally{drawing=false}
-      if(doc.querySelector('.mermaid:not([data-done]):not([data-error])'))drawCharts()}
+      if(doc.querySelector('.mermaid:not([data-done]):not([data-later]):not([data-error])'))drawCharts()}
     // Light / dark switch: diagrams are drawn again in the other colors.
     matchMedia('(prefers-color-scheme: dark)').addEventListener('change',()=>{doc.querySelectorAll('.mermaid[data-done]').forEach(el=>{el.removeAttribute('data-done');el.querySelector('.chart')?.remove()});typeset()});
     function applyMarks(){
@@ -833,7 +857,9 @@ enum MarkdownReaderPage {
       if(renderedPath!==path)marks=[];
       renderedPath=path;renderRevision=revision;stopReaderFollow();clearTimeout(scrollTimer);
       const anchor=fresh?null:topBlock(),key=anchor?anchor.dataset.line:null,delta=anchor?anchor.getBoundingClientRect().top:0;
-      apply();typeset();applyMarks();hide();if(bar.classList.contains('on')&&fq.value)runFind(true);
+      apply();
+      if(fresh){if(line)wb.scrollToLine(line,false);else window.scrollTo(0,0)}
+      prepareExtras();applyMarks();hide();if(bar.classList.contains('on')&&fq.value)runFind(true);
       if(line!==null&&line!==undefined){wb.scrollToLine(line,false)}
       else if(key!==null){const el=doc.querySelector('[data-line="'+key+'"]');if(el)window.scrollBy(0,el.getBoundingClientRect().top-delta)}
       else if(fresh){window.scrollTo(0,0)}
@@ -845,7 +871,7 @@ enum MarkdownReaderPage {
       hideSelection(){hide()},
       selectionAgentTitle(title){pop.querySelector('[data-act=agent]').textContent=title;if(picked)placeSelection()},
       render(html,line,fresh,path=null,revision=null){
-        renderPage(line,fresh,path,revision,()=>{doc.innerHTML=html;addCodeTools(doc)})},
+        renderPage(line,fresh,path,revision,()=>{doc.innerHTML=html})},
       patch(edits,line,path,revision){
         renderPage(line,false,path,revision,()=>{
           const selection=window.getSelection();
@@ -861,7 +887,7 @@ enum MarkdownReaderPage {
             }
             if(html){
               const template=document.createElement('template');template.innerHTML=html;
-              addCodeTools(template.content);doc.insertBefore(template.content,after);
+              doc.insertBefore(template.content,after);
             }
           }
         })},
@@ -881,7 +907,9 @@ enum MarkdownReaderPage {
       scrollToLine(line,smooth){stopReaderFollow();let target=null;for(const el of blocks()){if(+el.dataset.line<=line)target=el;else break}
         if(!target){window.scrollTo(0,0);return}
         if(line===0&&+target.dataset.line===0){window.scrollTo(0,0);return}
-        target.scrollIntoView({block:'start',behavior:smooth&&!reduceMotion.matches?'smooth':'auto'})}
+        target.scrollIntoView({block:'start',behavior:smooth&&!reduceMotion.matches?'smooth':'auto'});
+        // Hidden windows can suspend intersection callbacks during explicit navigation.
+        if(!smooth&&target.querySelector('[data-later]'))prepareExtras()}
     };
     let renderedPath=null,renderRevision=null,flashTimer=null,scrollTimer=null,followTimer=null,scrollIntentUntil=0,lastFollowLine=null,draggingScrollbar=false;
     function stopReaderFollow(){scrollIntentUntil=0;lastFollowLine=null;clearTimeout(followTimer);followTimer=null}
@@ -1076,14 +1104,16 @@ enum ReaderRenderCache {
         var html: String { blocks.joined() }
         var bytes: Int { htmlBytes + encodedHTML.utf8.count + text.utf8.count }
     }
-    private static var entries: [String: Entry] = [:]
-    private static var order: [String] = []
+    // A path can alternate between worktrees. Only the exact source and relative path determine
+    // HTML; JS state, file scheme handlers, drafts and rendered views belong to their own editor.
+    private static var entries = [Entry]()
     private static var bytes = 0
     static func find(path: String, text: String) -> Entry? {
-        guard let entry = entries[path], entry.text == text else { return nil }
-        order.removeAll { $0 == path }
-        order.append(path)
-        return entry
+        guard let i = entries.lastIndex(where: {
+            $0.path.utf8.elementsEqual(path.utf8) && $0.text.utf8.elementsEqual(text.utf8)
+        }) else { return nil }
+        if i != entries.count - 1 { entries.append(entries.remove(at: i)) }
+        return entries.last
     }
     /// Renders off the main thread and keeps the result. A prefetch of the same text already under way is reused.
     static func render(path: String, text: String, priority: TaskPriority) async -> Entry {
@@ -1109,6 +1139,10 @@ enum ReaderRenderCache {
     private struct PendingKey: Hashable {
         let path: String
         let text: String
+        // Canonically equivalent strings can have different UTF-16 offsets for task checkboxes.
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.path.utf8.elementsEqual(rhs.path.utf8) && lhs.text.utf8.elementsEqual(rhs.text.utf8)
+        }
     }
     private static var inFlight: [PendingKey: Task<Entry, Never>] = [:]
 
@@ -1122,13 +1156,13 @@ enum ReaderRenderCache {
     static let maximumPrefetch = 8
 
     static func store(_ entry: Entry) {
-        if let previous = entries.updateValue(entry, forKey: entry.path) { bytes -= previous.bytes }
+        let limit = 12 * 1024 * 1024
+        guard entry.bytes <= limit else { return }
+        // Bound retention of old drafts independently of the global LRU.
+        let siblings = entries.indices.filter { entries[$0].path == entry.path }
+        if siblings.count >= 2 { bytes -= entries.remove(at: siblings[0]).bytes }
+        entries.append(entry)
         bytes += entry.bytes
-        order.removeAll { $0 == entry.path }
-        order.append(entry.path)
-        // Bounded by size, not count: a few long documents must not pin many megabytes.
-        while order.count > 1, bytes > 12 * 1024 * 1024 || order.count > 16 {
-            if let removed = entries.removeValue(forKey: order.removeFirst()) { bytes -= removed.bytes }
-        }
+        while bytes > limit || entries.count > 16 { bytes -= entries.removeFirst().bytes }
     }
 }
