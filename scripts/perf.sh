@@ -1,6 +1,7 @@
 #!/bin/zsh
 # Measures launch and switching in the release app against a throwaway repository, then prints a summary.
 #   scripts/perf.sh [--budget] [runs] [source-repo]
+# FOLMI_PERF_DETAILS=1 runs extra isolated content/refresh measurements after all budget samples.
 # FOLMI_PERF_MANY_PROJECTS=1 adds 60 repositories and a linked worktree to the rail.
 # FOLMI_PERF_BUILD_SYSTEM=native uses SwiftPM without Xcode's optional Metal compiler.
 # With --budget, medians and the large/huge stall ratio are checked; the script exits 1 when one is over.
@@ -269,4 +270,7 @@ if budget:
     if over: sys.exit(1)
 if incomplete: sys.exit(1)
 PY
+if [[ "${FOLMI_PERF_DETAILS:-}" == 1 ]]; then
+  ./scripts/perf-details.sh "$work" "$runs"
+fi
 exit "$failed"

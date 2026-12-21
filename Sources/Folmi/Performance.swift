@@ -63,6 +63,7 @@ enum PerfLog {
     static var enabled: Bool { handle != nil }
     /// Whether the run drives itself through switches and quits (scripts/perf.sh).
     static let scripted = CommandLine.arguments.contains("--perf-run")
+    static let details = scripted && CommandLine.arguments.contains("--perf-details")
     private static var scriptStarted = false
     static func beginScriptRun() -> Bool {
         guard !scriptStarted else { return false }
@@ -141,7 +142,7 @@ enum PerfLog {
     }
 
     static func matchesUIRefresh(_ snapshot: RepositorySnapshot) -> Bool {
-        guard uiSample?.trace.name == "allChanges.refreshFrame", let expectedRefresh,
+        guard let name = uiSample?.trace.name, ["allChanges.refreshFrame", "detail.hugeRefresh"].contains(name), let expectedRefresh,
               let revision = snapshot.files.first(where: { $0.path == expectedRefresh.path })?.revision else { return false }
         return revision != expectedRefresh.revision
     }
@@ -201,11 +202,17 @@ enum PerfLog {
             if current.publishedAt != nil { uiPhase(trace, "frameQueue", since: queued) }
             interval(name, since: trace.start, detail: "sample=\(trace.id)")
             if let heartbeat = sample.heartbeat {
-                write("allChanges.stall", heartbeat.maximumIntervalMilliseconds, detail: "\(name) sample=\(trace.id)")
+                write(name == "detail.hugeRefresh" ? "detail.hugeStall" : "allChanges.stall", heartbeat.maximumIntervalMilliseconds, detail: "\(name) sample=\(trace.id)")
             }
             uiSample = nil
             uiFramePending = false
         }
+    }
+
+    static func didPaint(_ trace: UITrace) {
+        guard uiSample?.trace.id == trace.id else { return }
+        interval(trace.name, since: trace.start, detail: "sample=\(trace.id)")
+        uiSample = nil
     }
 
     static func cancelUI() {
@@ -247,6 +254,7 @@ enum PerfLog {
             }
         }
         write(name, milliseconds(ContinuousClock.now - start), detail: detail)
+        if largeProjectSwitch != nil && name != largeProjectSwitch?.metric { return }
         if ["reader.swift", "switch.diffFrame", "switch.refreshFrame", "switch.largeProject", "switch.hugeProject"].contains(name) { flushBodies(name) }
     }
     private static func milliseconds(_ elapsed: Duration) -> Double {
@@ -273,21 +281,25 @@ enum PerfLog {
         guard enabled else { return }
         // A later project must not finish an unpainted file-switch interval from the reader scenario.
         readerSwitch = nil
+        resetBodies()
         largeProjectSwitch?.heartbeat.stop()
         largeProjectFramePending = false
         largeProjectSwitch = (root, metric, .now, MainThreadHeartbeat())
         note("project.switch.begin", metric)
+        if details { write("detail.projectStart", Date().timeIntervalSince(processStart) * 1000, detail: metric) }
     }
 
     /// Called after the changes pane has installed the rows for the destination snapshot.
     static func largeProjectListReady(root: URL) {
         guard let pending = largeProjectSwitch, pending.root == root, !largeProjectFramePending else { return }
         largeProjectFramePending = true
+        if details { interval("detail.listUpdate", since: pending.start, detail: pending.metric) }
         afterFrame {
             guard let current = largeProjectSwitch, current.start == pending.start else { return }
             current.heartbeat.stop()
             interval(current.metric, since: current.start)
             write(current.metric + ".stall", current.heartbeat.maximumIntervalMilliseconds)
+            if details { measureDisplay(current.metric, since: current.start) }
             largeProjectSwitch = nil
             largeProjectFramePending = false
         }
@@ -306,7 +318,10 @@ enum PerfLog {
         let elapsed = ContinuousClock.now - start
         spent["\(name)", default: 0] += Double(elapsed.components.seconds) * 1000 + Double(elapsed.components.attoseconds) / 1e15
     }
-    static func resetBodies() { bodies = [:]; spent = [:] }
+    static func resetBodies() {
+        guard largeProjectSwitch == nil else { return }
+        bodies = [:]; spent = [:]
+    }
     private static func flushBodies(_ name: String) {
         let list = bodies.sorted { $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value }.map { "\($0.key)×\($0.value)" }
         write("bodies", Double(bodies.values.reduce(0, +)), detail: "\(name) " + list.joined(separator: " "))

@@ -308,6 +308,11 @@ final class DiffRowsPainter: NSView {
         let first = max(0, Int(floor((dirtyRect.minY + top) / height)))
         let last = min(canvas.displayCount - 1, Int(floor((dirtyRect.maxY + top) / height)))
         guard first <= last else { return }
+        defer {
+            if PerfLog.details, window != nil, !visibleRect.isEmpty {
+                PerfLog.didDrawSource(canvas.rowsKey)
+            }
+        }
         let width = canvas.columnWidth
         if canvas.unified {
             for row in first...last {

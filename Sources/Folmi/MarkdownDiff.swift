@@ -97,7 +97,8 @@ struct MarkdownDiffView: View {
                                      let point = DiffEditPoint(line: line, hunk: hunk)
                                      Task { await model.editDiffPoint(point, in: diff, renderedText: rendered.text) }
                                  } : nil,
-                                 editReveal: model.diffEditReveal?.key == diff.allChangesKey ? model.diffEditReveal : nil)
+                                 editReveal: model.diffEditReveal?.key == diff.allChangesKey ? model.diffEditReveal : nil,
+                                 paintTrace: PerfLog.details ? PerfLog.markdownTrace(for: diff.file.path) : nil)
             } else if failed {
                 Text("无法读取这份文件的两个版本，请切到「源码」查看。").foregroundStyle(.secondary)
             } else {
@@ -109,10 +110,15 @@ struct MarkdownDiffView: View {
             let key = self.key
             guard let texts = await model.markdownDiffTexts(diff) else { failed = true; return }
             let path = diff.file.path
+            let trace = PerfLog.details ? PerfLog.markdownTrace(for: path) : nil
+            if let trace { PerfLog.uiPhase(trace, "toTexts", since: trace.start) }
+            let start = ContinuousClock.now
             let built = await Task.detached(priority: .userInitiated) {
                 MarkdownDiffPage.build(path: path, base: texts.base, current: texts.current)
             }.value
             guard !Task.isCancelled else { return }
+            PerfLog.uiPhase(trace, "build", since: start)
+            PerfLog.uiPublished(trace)
             rendered = (key, built, texts.current)
         }
     }

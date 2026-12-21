@@ -909,6 +909,7 @@ final class FolmiModel {
         if showTerminal { startTerminal() }
         // The file tree is read beside the first diff instead of before it.
         PerfLog.spend("project.install", since: installStart)
+        if PerfLog.details { PerfLog.interval("detail.install", since: installStart, detail: String(state.files.count)) }
         PerfLog.mark("launch.diffStart")
         async let tree: Void = refreshProjectTree()
         await updateDiff()
@@ -1023,7 +1024,7 @@ final class FolmiModel {
             guard awaitingFileRevisions || next.fingerprint != current.fingerprint || next.branch != current.branch || next.head != current.head ||
                   next.branches != current.branches || next.remotes != current.remotes || next.remoteBranches != current.remoteBranches ||
                   next.stashCount != current.stashCount || next.unpushed != current.unpushed else { accepted = true; return }
-            let trace = PerfLog.matchesUIRefresh(next) ? PerfLog.uiTrace(for: "allChanges.refreshFrame") : nil
+            let trace = PerfLog.matchesUIRefresh(next) ? PerfLog.uiTrace(for: "allChanges.refreshFrame", "detail.hugeRefresh") : nil
             if let trace {
                 // A watcher refresh can already be reading when the fixture makes its edit.
                 PerfLog.uiPhase(trace, "status", elapsed: max(.zero, statusFinished - max(statusStarted, trace.start)))
@@ -1043,6 +1044,7 @@ final class FolmiModel {
             PerfLog.resetBodies()
             changeListInput = listInput
             snapshot = next
+            if trace?.name == "detail.hugeRefresh" { PerfLog.uiPublished(trace) }
             accepted = true
             autoRefreshCount += 1
             scheduleCommitSuggestion()

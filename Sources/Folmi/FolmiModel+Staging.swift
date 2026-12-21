@@ -121,6 +121,7 @@ extension FolmiModel {
         guard let start = diffSwitchStart else { return }
         diffSwitchStart = nil
         guard PerfLog.enabled else { return }
+        if PerfLog.details, let fileDiff { PerfLog.detailDiffPublished(fileDiff) }
         let published = ContinuousClock.now
         PerfLog.interval("switch.diffData", since: start, detail: detail)
         PerfLog.afterFrame {

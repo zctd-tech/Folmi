@@ -331,7 +331,13 @@ struct ChangesPane: View {
                     PerfLog.afterFrame { proxy.scrollTo(key) }
                 }
                 .onChange(of: model.snapshot?.fingerprint, initial: true) { _, _ in
-                    if let root = model.snapshot?.root { PerfLog.largeProjectListReady(root: root) }
+                    if let snapshot = model.snapshot {
+                        PerfLog.largeProjectListReady(root: snapshot.root)
+                        if PerfLog.details, PerfLog.matchesUIRefresh(snapshot) {
+                            PerfLog.uiViewReady("detail.hugeRefresh")
+                            PerfLog.uiFrame("detail.hugeRefresh")
+                        }
+                    }
                 }
                 .task(id: model.theme.style.instrument ? model.snapshot?.fingerprint : nil) { await model.loadLineCounts() }
                 // A file taken in leaves 工作区 and arrives in 暂存区 (and an agent's new file fades in) instead of the
@@ -1026,6 +1032,7 @@ struct FileChangeRow: View {
 
     var body: some View {
         let _ = PerfLog.body("FileChangeRow")
+        let _ = PerfLog.details ? PerfLog.sawSidebarRow() : ()
         HStack(alignment: .top, spacing: 8) {
             Image(systemName: file.isConflict ? "exclamationmark.triangle" : "doc.text")
                 .foregroundStyle(ThemeColor(token: onAccent ? .onAccent : (file.isConflict ? .modified : .secondaryText)))

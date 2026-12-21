@@ -20,6 +20,11 @@ extension FolmiModel {
             NSApp.activate(ignoringOtherApps: true)
             try? await Task.sleep(for: .seconds(2))
             PerfLog.launchOver = true
+            if PerfLog.details {
+                await runDetailPerf()
+                NSApp.terminate(nil)
+                return
+            }
             // Like a person going down the changes list: the list is what is on screen.
             showSideTab(.changes)
             for file in filesInArea.prefix(8) {
@@ -251,7 +256,7 @@ extension FolmiModel {
         return true
     }
 
-    private func waitForPerf(_ metric: String, until ready: () -> Bool) async -> Bool {
+    func waitForPerf(_ metric: String, until ready: () -> Bool) async -> Bool {
         let deadline = ContinuousClock.now + .seconds(20)
         while !ready() {
             guard ContinuousClock.now < deadline else {
@@ -263,7 +268,7 @@ extension FolmiModel {
         return true
     }
 
-    private func waitForPerfFrame() async {
+    func waitForPerfFrame() async {
         // A loaded project can still have a reader/list layout queued for its first frame.
         // Finish that frame before starting the next project's measurement.
         await withCheckedContinuation { continuation in
@@ -271,7 +276,7 @@ extension FolmiModel {
         }
     }
 
-    private func waitForPerfProject(_ path: String, measured: Bool = false) async -> Bool {
+    func waitForPerfProject(_ path: String, measured: Bool = false) async -> Bool {
         let deadline = ContinuousClock.now + .seconds(30)
         while busy || repositoryURL?.path != path || (measured && PerfLog.largeProjectSwitchPending) {
             guard ContinuousClock.now < deadline else {

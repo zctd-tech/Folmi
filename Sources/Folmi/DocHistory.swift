@@ -96,6 +96,7 @@ struct StaticReaderView: NSViewRepresentable {
     let root: URL?
     var onEditPoint: ((Int) -> Void)?
     var editReveal: DiffEditReturn?
+    var paintTrace: PerfLog.UITrace? = nil
 
     func makeCoordinator() -> Coordinator { Coordinator() }
     func makeNSView(context: Context) -> WKWebView {
@@ -141,7 +142,23 @@ struct StaticReaderView: NSViewRepresentable {
                 lastReveal = reveal.id
                 scripts.append("wb.scrollToLine(\(reveal.line - 1),false)")
             }
-            if !scripts.isEmpty { webView.evaluateJavaScript(scripts.joined(separator: ";"), completionHandler: nil) }
+            guard !scripts.isEmpty else { return }
+            let source = scripts.joined(separator: ";")
+            guard let trace = view.paintTrace else {
+                webView.evaluateJavaScript(source, completionHandler: nil)
+                return
+            }
+            PerfLog.uiViewReady(trace.name)
+            // Wait for this revision's DOM, marks and removed blocks, not the loading indicator.
+            webView.callAsyncJavaScript(source + """
+            ;void document.body.offsetHeight;
+            await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+            return !!document.querySelector('#doc > *');
+            """, arguments: [:], in: nil, in: .page) { [weak self, weak webView] result in
+                guard self?.pending?.paintTrace?.id == trace.id, webView?.window != nil,
+                      case .success(let visible) = result, visible as? Bool == true else { return }
+                PerfLog.didPaint(trace)
+            }
         }
 
         private static func editControls(marks: String, olds: String) -> String {
