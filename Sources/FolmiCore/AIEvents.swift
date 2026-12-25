@@ -138,7 +138,7 @@ public enum AIEventStore {
     public static func patchPaths(_ patch: String) -> [String] {
         let prefixes = ["*** Add File: ", "*** Update File: ", "*** Delete File: ", "*** Move to: "]
         var paths: [String] = []
-        for line in patch.split(separator: "\n", omittingEmptySubsequences: false) {
+        for line in UTF8Text.lines(patch) {
             let line = String(line).trimmingCharacters(in: .newlines)
             for prefix in prefixes where line.hasPrefix(prefix) {
                 let path = String(line.dropFirst(prefix.count))

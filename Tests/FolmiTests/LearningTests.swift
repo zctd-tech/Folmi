@@ -206,6 +206,40 @@ final class LearningTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: claude), change.after, "displayed diff must reconstruct the exact write")
     }
 
+    /// Swift reads "\r\n" as one character, so rules and line ends of a CRLF file are easy to misread.
+    func testRulesInACRLFFileKeepItsLineEndingsAndAreNotRepeated() {
+        func crlf(_ text: String) -> String { text.replacingOccurrences(of: "\n", with: "\r\n") }
+        for original in ["# 项目说明\n\n正文\n", "# 项目说明\n\n", "没有末尾换行", "标题\n没有末尾换行"] {
+            let one = RulesFile.adding("甲。", to: original), two = RulesFile.adding("乙。", to: one)
+            // A file without any line end yet gives no style to follow.
+            guard original.contains("\n") else { XCTAssertFalse(one.contains("\r\n")); continue }
+            XCTAssertEqual(Array(RulesFile.adding("甲。", to: crlf(original)).utf8), Array(crlf(one).utf8), original)
+            XCTAssertEqual(Array(RulesFile.adding("乙。", to: crlf(one)).utf8), Array(crlf(two).utf8), original)
+            XCTAssertEqual(RulesFile.rules(in: crlf(two)), ["甲。", "乙。"])
+            XCTAssertEqual(Array(RulesFile.adding("甲。", to: crlf(two)).utf8), Array(crlf(two).utf8), "already there")
+            let tail = "\n## 之后加的\n尾巴\n"
+            for (rule, text) in [("甲。", two + tail), ("甲。", one + tail)] {
+                XCTAssertEqual(Array(RulesFile.removing(rule, from: crlf(text)).utf8), Array(crlf(RulesFile.removing(rule, from: text)).utf8), original)
+            }
+        }
+    }
+
+    func testRulePreviewOfACRLFFileWithBOMMatchesTheWriteAndCanBeApplied() throws {
+        let root = try ruleFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let claude = root.appendingPathComponent("CLAUDE.md")
+        let original = Data([0xEF, 0xBB, 0xBF]) + Data("# 说明\r\n\r\n正文\r\n".utf8)
+        try original.write(to: claude)
+        let change = try XCTUnwrap(try RulesFile.preview("新规则", root: root).changes.first)
+        XCTAssertEqual(change.after.prefix(original.count), original, "nothing outside the section changes, not even the BOM")
+        XCTAssertFalse(change.diff.contains("No newline at end of file"), change.diff)
+        XCTAssertEqual(change.diff.utf8.reduce(0) { $0 + ($1 == 10 ? 1 : 0) }, 3 + 3 + 6, "header, context, then one line per added line")
+        let patch = root.appendingPathComponent("preview.patch")
+        try Data(change.diff.utf8).write(to: patch)
+        _ = try GitProcess(directory: root, environment: [:]).run(["apply", "--whitespace=nowarn", "--", patch.path])
+        XCTAssertEqual(try Data(contentsOf: claude), change.after, "displayed diff must reconstruct the exact write")
+    }
+
     func testCommitStyleFollowsTheRepository() {
         XCTAssertTrue(AIPrompts.usesConventionalCommits(["feat: a", "fix(ui): b", "chore: c"]))
         XCTAssertFalse(AIPrompts.usesConventionalCommits(["AI 设置：多个服务商", "收尾小项：减弱动态效果", "feat: x"]))
@@ -240,5 +274,18 @@ final class LearningTests: XCTestCase {
         model.removeRule(proposal.rule)
         XCTAssertTrue(model.projectRules.isEmpty)
         XCTAssertTrue(model.ruleProposals.isEmpty, "a written proposal is not offered again after its rule is removed")
+
+        // Adding and removing a rule leaves the rest of a CRLF file with a BOM byte for byte.
+        let url = demo.root.appendingPathComponent("CLAUDE.md")
+        let original = Data([0xEF, 0xBB, 0xBF]) + Data("# 说明\r\n正文\r\n".utf8)
+        try original.write(to: url)
+        XCTAssertTrue(model.writeRule("甲。", proposal: nil))
+        XCTAssertTrue(model.writeRule("乙。", proposal: nil))
+        XCTAssertEqual(model.projectRules, ["甲。", "乙。"])
+        model.removeRule("甲。")
+        XCTAssertEqual(model.projectRules, ["乙。"])
+        let kept = try Data(contentsOf: url)
+        XCTAssertEqual(kept.prefix(original.count), original)
+        XCTAssertFalse(String(decoding: kept, as: UTF8.self).replacingOccurrences(of: "\r\n", with: "").contains("\n"), "one kind of line end")
     }
 }

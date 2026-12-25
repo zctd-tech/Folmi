@@ -2,6 +2,16 @@
 
 每个版本改了什么。版本号见 [VERSION](VERSION)，安装包在 [Releases](https://github.com/zctd-tech/Folmi/releases)。
 
+## 未发布
+
+### 修复
+
+- Windows 换行（CRLF）的文件，按块收下、撤回或丢弃「末尾有没有换行」的改动时，不再多写入一个换行。
+- 正文里提到「Binary files」等字样的代码和文档不再被当成二进制文件，可以照常看差异、按块收下。
+- 项目用 Windows 换行（CRLF）时，调用图能正确标出 AI 本轮改过的函数，`tsconfig.json` 带注释也能识别路径别名。AI 通过 MCP 查改动影响时不再漏掉后面的改动。
+- Codex 一次修改多个 Windows 换行的文件时，每个文件都会算进这一轮。
+- 「越用越顺手」把规则写进 Windows 换行的 CLAUDE.md、AGENTS.md 时，会沿用文件原来的换行，不再重复写入同一条规则，预览也和实际写入的内容一致。文件开头的 BOM 标记会保留。
+
 ## 0.25.0 — 2026-12-21
 
 ### 新增

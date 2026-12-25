@@ -450,7 +450,7 @@ public actor GitRepository {
         else if actual.originalPath != nil { notice = "重命名请使用整个文件操作。" }
         else if raw.components(separatedBy: "\n").contains(where: { $0.hasPrefix("index ") && $0.hasSuffix(" 120000") }) { notice = "符号链接请使用整个文件操作。" }
         else if raw.components(separatedBy: "\n").contains(where: { $0.hasPrefix("index ") && $0.hasSuffix(" 160000") }) { notice = "子模块请使用整个文件操作。" }
-        else if raw.contains("Binary files ") || raw.contains("GIT binary patch") { notice = "二进制文件仅支持整个文件操作。" }
+        else if !actual.isUntracked, Patch.isBinary(raw) { notice = "二进制文件仅支持整个文件操作。" }
         else if raw.contains("\nnew file mode ") || raw.contains("\ndeleted file mode ") || raw.contains("\nold mode ") || raw.contains("\nnew mode ") { notice = "新增、删除或文件模式变化请使用整个文件操作。" }
         else if hunks.isEmpty, notice == nil { notice = "当前区域没有可操作的文本差异。" }
         let fingerprint = SHA256.hash(data: Data(((actual.revision ?? snapshotFingerprint) + "\0" + area.rawValue + "\0" + actual.path + "\0" + raw).utf8)).map { String(format: "%02x", $0) }.joined()
@@ -967,7 +967,7 @@ public actor GitRepository {
                             isPartialSupported: false, notice: "差异包含非 UTF-8 文本，无法显示。", versions: versions)
         }
         let hunks = Patch.hunks(raw)
-        let notice: String? = raw.contains("Binary files ") || raw.contains("GIT binary patch") ? "二进制文件，无法显示文本差异。"
+        let notice: String? = Patch.isBinary(raw) ? "二进制文件，无法显示文本差异。"
             : (hunks.isEmpty ? (file.originalPath == nil ? "没有文本差异（可能只是文件模式变化）。" : "文件已改名，内容没有变化。") : nil)
         return FileDiff(file: change, area: area, rawPatch: raw, hunks: hunks, fingerprint: key,
                         isPartialSupported: false, notice: notice, versions: versions)

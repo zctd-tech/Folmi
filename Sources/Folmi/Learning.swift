@@ -220,18 +220,18 @@ enum RulesFile {
         catch let error as CocoaError where error.code == .fileReadNoSuchFile { return nil }
     }
 
+    /// The file's text with its byte-order mark, so writing it back keeps the mark.
+    static func text(_ data: Data, of url: URL) throws -> String {
+        guard let text = UTF8Text.decode(data) else { throw WriteError.unreadable(url.lastPathComponent) }
+        return text
+    }
+
     /// Capture both the exact bytes to display and the bytes to write. A read failure must never look like an empty file.
     static func preview(_ rule: String, root: URL) throws -> WritePreview {
         let rule = normalizedRule(rule)
         let changes = try targets(root: root).map { url in
             let before = try contents(url)
-            let current: String
-            if let before {
-                guard let decoded = String(data: before, encoding: .utf8) else { throw WriteError.unreadable(url.lastPathComponent) }
-                current = decoded
-            } else {
-                current = ""
-            }
+            let current = try before.map { try text($0, of: url) } ?? ""
             let next = rule.isEmpty ? current : adding(rule, to: current)
             return Change(url: url, before: before, after: Data(next.utf8),
                           diff: unifiedDiff(before: current, after: next, path: url.lastPathComponent, isNew: before == nil))
@@ -253,9 +253,11 @@ enum RulesFile {
         guard Data(before.utf8) != Data(after.utf8) else { return "" }
         func lines(_ text: String) -> [String] {
             guard !text.isEmpty else { return [] }
+            // Compared as bytes: "\r\n" is one Character, so `hasSuffix("\n")` is false for a CRLF file.
+            let ended = text.utf8.last == 10
             var result = text.components(separatedBy: "\n")
-            if text.hasSuffix("\n") { result.removeLast() }
-            return result.enumerated().map { index, line in line + (index < result.count - 1 || text.hasSuffix("\n") ? "\n" : "") }
+            if ended { result.removeLast() }
+            return result.enumerated().map { index, line in line + (index < result.count - 1 || ended ? "\n" : "") }
         }
         let old = lines(before), new = lines(after)
         var prefix = 0, suffix = 0
@@ -270,7 +272,7 @@ enum RulesFile {
         result += "@@ -\(oldCount == 0 ? begin : begin + 1),\(oldCount) +\(newCount == 0 ? begin : begin + 1),\(newCount) @@\n"
         func append(_ line: String, _ marker: String) {
             result += marker + line
-            if !line.hasSuffix("\n") { result += "\n\\ No newline at end of file\n" }
+            if line.utf8.last != 10 { result += "\n\\ No newline at end of file\n" }
         }
         for line in old[begin..<prefix] { append(line, " ") }
         for line in old[prefix..<(old.count - suffix)] { append(line, "-") }
@@ -287,7 +289,7 @@ enum RulesFile {
 
     static func rules(in text: String) -> [String] {
         var seen = Set<String>()
-        return blocks(in: text).flatMap { text[$0.section].components(separatedBy: "\n") }.compactMap { line in
+        return blocks(in: text).flatMap { UTF8Text.lines(String(text[$0.section])) }.compactMap { line in
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             guard trimmed.hasPrefix("- ") else { return nil }
             let rule = String(trimmed.dropFirst(2))
@@ -295,21 +297,23 @@ enum RulesFile {
         }
     }
 
-    /// The text with `rules` as the whole section: added at the end when there was none, removed when empty.
+    /// The text with `rules` as the whole section: added at the end when there was none, removed when empty. The section
+    /// uses the file's own line ends.
     static func replacing(rules: [String], in text: String) -> String {
-        let body = rules.isEmpty ? "" : "\(start)\n\(heading)\n\n" + rules.map { "- " + $0 }.joined(separator: "\n") + "\n\(end)"
+        let newline = text.contains("\r\n") ? "\r\n" : "\n"
+        let body = rules.isEmpty ? "" : ([start, heading, ""] + rules.map { "- " + $0 } + [end]).joined(separator: newline)
         let existing = blocks(in: text)
         if !existing.isEmpty {
             var next = text
             for (index, block) in existing.enumerated().reversed() {
                 next.replaceSubrange(block.whole, with: index == 0 ? body : "")
             }
-            if body.isEmpty { next = next.replacingOccurrences(of: "\n\n\n", with: "\n\n") }
+            if body.isEmpty { next = next.replacingOccurrences(of: newline + newline + newline, with: newline + newline) }
             return next
         }
         guard !body.isEmpty else { return text }
-        let separator = text.isEmpty ? "" : text.hasSuffix("\n\n") ? "" : text.hasSuffix("\n") ? "\n" : "\n\n"
-        return text + separator + body + "\n"
+        let separator = text.isEmpty || text.hasSuffix(newline + newline) ? "" : text.hasSuffix(newline) ? newline : newline + newline
+        return text + separator + body + newline
     }
     static func adding(_ rule: String, to text: String) -> String {
         let current = rules(in: text)
@@ -387,7 +391,7 @@ extension FolmiModel {
     /// The rules already in the project's CLAUDE.md section.
     var projectRules: [String] {
         guard let root = repositoryURL else { return [] }
-        return RulesFile.targets(root: root).flatMap { url in RulesFile.rules(in: (try? String(contentsOf: url, encoding: .utf8)) ?? "") }
+        return RulesFile.targets(root: root).flatMap { url in RulesFile.rules(in: (try? RulesFile.text(Data(contentsOf: url), of: url)) ?? "") }
             .reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }
     }
 
@@ -461,7 +465,7 @@ extension FolmiModel {
         guard let root = repositoryURL else { return }
         do {
             for url in RulesFile.targets(root: root) where FileManager.default.fileExists(atPath: url.path) {
-                let current = try String(contentsOf: url, encoding: .utf8)
+                let current = try RulesFile.text(Data(contentsOf: url), of: url)
                 let next = RulesFile.removing(rule, from: current)
                 if next != current { try next.write(to: url, atomically: true, encoding: .utf8) }
             }

@@ -146,6 +146,12 @@ final class MCPServerTests: XCTestCase {
         XCTAssertEqual(changes.lines, [1, 9, 10]); XCTAssertEqual(changes.gaps, [5])
     }
 
+    func testNewSideLinesFromADiffOfACRLFFile() {
+        let diff = "@@ -1 +1 @@\n-a\r\n+b\r\n@@ -5,2 +4,0 @@\n-c\r\n-d\r\n@@ -9,0 +9,2 @@\n+e\r\n+f\r\n"
+        let changes = MCPServer.newSideChanges(diff)
+        XCTAssertEqual(changes.lines, [1, 9, 10]); XCTAssertEqual(changes.gaps, [5])
+    }
+
     func testCommentsAndReplies() throws {
         let server = server()
         XCTAssertEqual(try call(server, "list_review_comments").text, "No review comments.")

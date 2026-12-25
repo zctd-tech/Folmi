@@ -1,6 +1,12 @@
 import Foundation
 
 enum Patch {
+    /// Git's own notice in place of a text diff. It starts a line; lines of the file itself always follow a "+", "-" or
+    /// " " in a patch, so source code that only mentions these words is still text.
+    static func isBinary(_ raw: String) -> Bool {
+        raw.contains("\nBinary files ") || raw.contains("\nGIT binary patch")
+    }
+
     static func hunks(_ raw: String) -> [DiffHunk] {
         var result: [DiffHunk] = []
         var header: String?, start = 0, lines: [DiffLine] = []
@@ -49,7 +55,8 @@ enum Patch {
 
         // Index lines, each remembering whether it ended with "\n".
         var lines = index.components(separatedBy: "\n").map { (text: $0, newline: true) }
-        if index.hasSuffix("\n") || index.isEmpty { lines.removeLast() } else { lines[lines.count - 1].newline = false }
+        // Compared as bytes: "\r\n" is one Character, so `hasSuffix("\n")` is false for a CRLF file.
+        if index.utf8.last == 10 || index.isEmpty { lines.removeLast() } else { lines[lines.count - 1].newline = false }
         if index.isEmpty { lines = [] }
 
         var cursor = indexCountIsZero ? indexStart : indexStart - 1

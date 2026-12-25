@@ -176,7 +176,8 @@ public struct FileDiff: Sendable {
     }
     /// Git found no text to compare: a binary file, or a new file that is not UTF-8 text.
     public var isBinary: Bool {
-        rawPatch.contains("Binary files ") || rawPatch.contains("GIT binary patch") || notice?.contains("二进制") == true
+        // An untracked file's `rawPatch` is its own text, not a patch.
+        (!file.isUntracked && Patch.isBinary(rawPatch)) || notice?.contains("二进制") == true
     }
 }
 

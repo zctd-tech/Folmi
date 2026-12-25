@@ -15,4 +15,10 @@ public enum UTF8Text {
         guard let text = String(data: rest, encoding: .utf8) else { return nil }
         return marks == 0 ? text : String(repeating: "\u{FEFF}", count: marks) + text
     }
+
+    /// Lines without their "\n" or "\r\n". Swift reads "\r\n" as one character, so `split(separator: "\n")` leaves the
+    /// lines of a CRLF file joined.
+    public static func lines(_ text: String) -> [Substring] {
+        text.split(omittingEmptySubsequences: false, whereSeparator: { $0 == "\n" || $0 == "\r\n" })
+    }
 }

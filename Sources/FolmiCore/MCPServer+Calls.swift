@@ -226,7 +226,7 @@ extension MCPServer {
     /// From `git diff -U0`: the new-side lines each hunk adds, and where a hunk only removes (the line after it).
     static func newSideChanges(_ diff: String) -> (lines: [Int], gaps: [Int]) {
         var lines: [Int] = [], gaps: [Int] = []
-        for header in diff.split(separator: "\n") where header.hasPrefix("@@") {
+        for header in UTF8Text.lines(diff) where header.hasPrefix("@@") {
             guard let match = header.firstMatch(of: /\+(\d+)(?:,(\d+))?/), let start = Int(match.1) else { continue }
             let count = match.2.flatMap { Int($0) } ?? 1
             if count > 0 { lines += Array(start..<(start + count)) } else { gaps.append(start + 1) }

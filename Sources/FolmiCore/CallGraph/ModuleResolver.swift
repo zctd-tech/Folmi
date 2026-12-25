@@ -120,7 +120,7 @@ struct ModuleResolver: Sendable {
             }
             if c == "\"" { inString = true; out.append(c); index += 1; continue }
             if c == "/", index + 1 < characters.count, characters[index + 1] == "/" {
-                while index < characters.count, characters[index] != "\n" { index += 1 }; continue
+                while index < characters.count, characters[index] != "\n", characters[index] != "\r\n" { index += 1 }; continue
             }
             if c == "/", index + 1 < characters.count, characters[index + 1] == "*" {
                 index += 2

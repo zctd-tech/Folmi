@@ -19,6 +19,13 @@ final class CodexHookEventsTests: XCTestCase {
         XCTAssertEqual(AIEventStore.patchPaths(patch), ["added.txt", "old.txt", "nested/new.txt", "removed.txt"])
     }
 
+    func testPatchToCRLFFilesStillListsEveryFile() {
+        let patch = "*** Begin Patch\n*** Update File: a.txt\n@@\n-before\r\n+after\r\n*** Update File: b.txt\n@@\n-x\r\n+y\r\n*** End Patch\n"
+        XCTAssertEqual(AIEventStore.patchPaths(patch), ["a.txt", "b.txt"])
+        let allCRLF = patch.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\n", with: "\r\n")
+        XCTAssertEqual(AIEventStore.patchPaths(allCRLF), ["a.txt", "b.txt"])
+    }
+
     func testPathsCannotEscapeOrReadGitOrFollowLinks() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("codex-paths-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: root.appendingPathComponent("nested"), withIntermediateDirectories: true)

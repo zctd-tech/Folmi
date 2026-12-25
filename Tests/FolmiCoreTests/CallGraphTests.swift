@@ -366,6 +366,39 @@ final class CallGraphTests: XCTestCase {
         XCTAssertEqual(graph.changedSymbols(before: [orders: try Data(contentsOf: root.appendingPathComponent(orders))], root: root), [])
     }
 
+    /// Swift reads "\r\n" as one character, so splitting on "\n" sees a CRLF file as a single line.
+    func testCRLFProjectGivesTheSameGraphAndChangedFunctions() throws {
+        func links(_ graph: CallGraph) -> [String: [CallLink]] {
+            Dictionary(uniqueKeysWithValues: graph.symbols.map { ($0.id, graph.callers(of: $0)) })
+        }
+        // An alias of the project's own: `@/` would still resolve by convention if tsconfig could not be read.
+        try Data("{\n  // path aliases\n  \"compilerOptions\": { \"paths\": { \"@/*\": [\"src/*\"], \"$lib/*\": [\"src/lib/*\"] } }\n}\n".utf8)
+            .write(to: root.appendingPathComponent("web/tsconfig.json"))
+        try Data("import { http } from '$lib/http'\nexport function ping() {\n  return http('/ping')\n}\n".utf8)
+            .write(to: root.appendingPathComponent("web/src/ping.ts"))
+        let lf = try graph()
+        XCTAssertTrue(titles(lf.callers(of: try symbol(lf, "http", in: "web/src/lib/http.ts"))).contains("ping"))
+        for path in try FileManager.default.subpathsOfDirectory(atPath: root.path) {
+            let url = root.appendingPathComponent(path)
+            guard let text = try? String(contentsOf: url, encoding: .utf8) else { continue }
+            try Data(text.replacingOccurrences(of: "\n", with: "\r\n").utf8).write(to: url)
+        }
+        let crlf = try graph()
+        XCTAssertEqual(crlf.symbols, lf.symbols)
+        XCTAssertEqual(links(crlf), links(lf), "tsconfig comments must not swallow the path aliases")
+
+        let orders = "web/src/api/orders.ts"
+        let old = try change(orders, "return request(`/api/orders/${encodeURIComponent(id)}`)", "return request(`/api/v2/orders/${id}`)")
+        let graph = try graph()
+        func names(_ before: Data) -> Set<String> {
+            let changed = graph.changedSymbols(before: [orders: Optional(before)], root: root)
+            return Set(graph.symbols.filter { changed.contains($0.id) }.map(\.qualifiedName))
+        }
+        XCTAssertEqual(names(old), ["getOrder"])
+        let now = String(decoding: try Data(contentsOf: root.appendingPathComponent(orders)), as: UTF8.self)
+        XCTAssertEqual(names(Data(now.replacingOccurrences(of: "\r\n", with: "\n").utf8)), [], "only the line endings differ")
+    }
+
     func testUnchangedFilesComeFromTheCache() throws {
         let files = ["web/src/lib/http.ts", "web/src/api/orders.ts", "web/tsconfig.json"]
         let (first, cache) = CallGraph.build(root: root, files: files, cache: CallGraphCache())

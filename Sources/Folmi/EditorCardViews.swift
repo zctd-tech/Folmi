@@ -248,7 +248,7 @@ struct DiffPane: View {
     /// One Markdown file, shown rendered unless the user switched this view to source.
     private var renderedMarkdown: FileDiff? {
         guard model.fileDiffs.count == 1, let diff = model.fileDiffs.first, model.showsRenderedMarkdownDiff(diff),
-              EditorWorkspace.isMarkdownPath(diff.file.path), !diff.rawPatch.contains("Binary files ") else { return nil }
+              EditorWorkspace.isMarkdownPath(diff.file.path), !diff.isBinary else { return nil }
         return diff
     }
 }

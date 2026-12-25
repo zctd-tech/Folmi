@@ -452,6 +452,82 @@ final class GitRepositoryTests: XCTestCase {
         XCTAssertTrue(try f.git(["ls-files", "-s", "--", "tool.sh"]).hasPrefix("100755 "))
     }
 
+    // Swift reads "\r\n" as one character, so the end of a CRLF file is easy to misjudge.
+    func testRemovingFinalNewlineOfCRLFFileRoundTripsExactly() async throws {
+        try await checkOnlyHunkRoundTrips(from: "one\r\ntwo\r\n", to: "one\r\ntwo")
+    }
+
+    func testAddingFinalNewlineToCRLFFileRoundTripsExactly() async throws {
+        try await checkOnlyHunkRoundTrips(from: "one\r\ntwo", to: "one\r\ntwo\r\n")
+    }
+
+    /// Stages, unstages and discards the file's only hunk; each step must give exactly the bytes of the other side.
+    private func checkOnlyHunkRoundTrips(from before: String, to after: String, line: UInt = #line) async throws {
+        let f = try Fixture(); try f.initial("sample.txt", before)
+        try f.write("sample.txt", after)
+        let working = try await onlyFile(f, .working)
+        try await f.repo.apply(diff: working, hunkID: XCTUnwrap(working.hunks.first).id)
+        XCTAssertEqual(Array(try f.index().utf8), Array(after.utf8), "staged", line: line)
+        try f.git(["add", "sample.txt"])
+        let staged = try await onlyFile(f, .staged)
+        try await f.repo.apply(diff: staged, hunkID: XCTUnwrap(staged.hunks.first).id)
+        XCTAssertEqual(Array(try f.index().utf8), Array(before.utf8), "unstaged", line: line)
+        try f.git(["reset", "--quiet"])
+        let again = try await onlyFile(f, .working)
+        _ = try await f.repo.discard(diff: again, hunkID: XCTUnwrap(again.hunks.first).id)
+        XCTAssertEqual(Array(try f.read("sample.txt").utf8), Array(before.utf8), "discarded", line: line)
+    }
+
+    func testTextMentioningGitBinaryNoticesIsNotTreatedAsBinary() async throws {
+        let f = try Fixture()
+        let before = "if raw.contains(\"Binary files \") {}\nBinary files a and b differ\nGIT binary patch\nend\n"
+        let after = before.replacingOccurrences(of: "end\n", with: "END\n")
+        try f.initial("sample.txt", before)
+        try f.write("sample.txt", after)
+        let working = try await onlyFile(f, .working)
+        XCTAssertFalse(working.isBinary)
+        XCTAssertTrue(working.isPartialSupported, working.notice ?? "")
+        try await f.repo.apply(diff: working, hunkID: XCTUnwrap(working.hunks.first).id)
+        XCTAssertEqual(try f.index(), after)
+
+        try f.git(["commit", "-m", "Edit"])
+        let id = try f.git(["rev-parse", "HEAD"]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let past = try await f.repo.commitDiff(id, file: CommitFileChange(path: "sample.txt", status: "M"))
+        XCTAssertNil(past.notice)
+        XCTAssertFalse(past.isBinary)
+        let turn = try await f.repo.contentDiff(path: "sample.txt", before: Data(before.utf8), after: Data(after.utf8))
+        XCTAssertNil(turn.notice)
+        XCTAssertEqual(turn.hunks.count, 1)
+
+        // A new file is shown as its own text, not as a patch, so its lines carry no "+".
+        try f.write("new.txt", before)
+        let created = try await onlyFile(f, .working)
+        XCTAssertTrue(created.file.isUntracked)
+        XCTAssertFalse(created.isBinary)
+        XCTAssertEqual(created.notice, "新文件请先按整个文件暂存。")
+    }
+
+    func testRealBinaryChangesAreStillRecognized() async throws {
+        let f = try Fixture()
+        let url = f.directory.appendingPathComponent("p.bin")
+        try Data([1, 0, 2]).write(to: url)
+        let created = try await onlyFile(f, .working)
+        XCTAssertTrue(created.isBinary)
+        try f.git(["add", "p.bin"]); try f.git(["commit", "-m", "Binary"])
+        try Data([1, 0, 3]).write(to: url)
+        let working = try await onlyFile(f, .working)
+        XCTAssertTrue(working.isBinary)
+        XCTAssertFalse(working.isPartialSupported)
+        try f.git(["commit", "-am", "Edit"])
+        let id = try f.git(["rev-parse", "HEAD"]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let past = try await f.repo.commitDiff(id, file: CommitFileChange(path: "p.bin", status: "M"))
+        XCTAssertTrue(past.isBinary)
+        XCTAssertNotNil(past.notice)
+        let turn = try await f.repo.contentDiff(path: "p.bin", before: Data([1, 0, 2]), after: Data([1, 0, 3]))
+        XCTAssertTrue(turn.isBinary)
+        XCTAssertTrue(turn.hunks.isEmpty)
+    }
+
     func testIndexFileReadAndReplaceKeepModeAndRefuseStaleObject() async throws {
         let f = try Fixture(); try f.initial("tool.sh", "one\ntwo\n")
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: f.directory.appendingPathComponent("tool.sh").path)

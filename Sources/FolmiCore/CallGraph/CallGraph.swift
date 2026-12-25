@@ -569,7 +569,7 @@ extension CallGraph {
                 // New in this turn: everything in it is new.
                 ids.formUnion(indices.map { symbols[$0] }.filter { $0.kind != .module }.map(\.id)); continue
             }
-            func lines(_ data: Data) -> [Substring] { String(decoding: data, as: UTF8.self).split(separator: "\n", omittingEmptySubsequences: false) }
+            func lines(_ data: Data) -> [Substring] { UTF8Text.lines(String(decoding: data, as: UTF8.self)) }
             let changes = LineDiff.changes(old: lines(old), new: lines(now), maxEdits: 5_000)
             let added = changes.flatMap { $0.new.map { $0 + 1 } }
             let gaps = changes.filter(\.isDeletion).map { $0.new.lowerBound + 1 }

@@ -22,7 +22,7 @@ extension GitRepository {
                 throw FolmiError.git(exitCode: output.status, message: String(decoding: output.stderr, as: UTF8.self))
             }
             let raw = output.text
-            let binary = raw.contains("Binary files ")
+            let binary = Patch.isBinary(raw)
             let code = before == nil ? "A" : (after == nil ? "D" : "M")
             return FileDiff(file: FileChange(path: path, indexCode: ".", worktreeCode: code), area: .working, rawPatch: raw,
                             hunks: binary ? [] : Patch.hunks(raw),

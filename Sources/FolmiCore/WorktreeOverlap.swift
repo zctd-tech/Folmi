@@ -68,7 +68,7 @@ extension GitRepository {
             let p = try patch(x, from: head, to: one), q = try patch(y, from: other, to: two)
             let uncertain = head != other || merge.status > 1 || p.isEmpty || q.isEmpty ||
                 [x, y].contains { $0.isConflict || $0.isSubmodule || $0.originalPath != nil || $0.indexCode == "D" || $0.worktreeCode == "D" } ||
-                p.contains("Binary files ") || q.contains("Binary files ")
+                Patch.isBinary(p) || Patch.isBinary(q)
             results.append(WorktreeOverlap(id: path, risk: uncertain ? .unknown : conflicts.contains(path) ? .conflict : .shared,
                                            left: p, right: q))
         }
