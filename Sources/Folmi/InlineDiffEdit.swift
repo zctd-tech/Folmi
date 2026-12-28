@@ -138,7 +138,9 @@ struct InlineDiffRows: View {
             HStack(spacing: 0) {
                 ReadOnlyCodeText(text: edit.left)
                 Divider()
-                CodeDraftEditor(text: Binding(get: { edit.text }, set: edit.update), identifier: "inline-diff-editor",
+                // A closure, not `edit.update` itself: Swift 6.3 (the one on CI) crashes while compiling the conversion of a
+                // main-actor method to the setter type.
+                CodeDraftEditor(text: Binding(get: { edit.text }, set: { edit.update($0) }), identifier: "inline-diff-editor",
                                 ready: edit.focus, save: { edit.save(model: model, done: done) })
                     .disabled(!edit.current)
                     .overlay(Rectangle().stroke(ThemeColor(token: .accent, opacity: 0.6)))
